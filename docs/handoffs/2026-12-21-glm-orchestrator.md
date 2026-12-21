@@ -1,12 +1,12 @@
 # Handoff: build Fondly with GLM 5.4 and one ds-1214-eco worker
 
-Written 2026-12-21 15:40 EST. Every claim was true then and may have changed. Check branches, commits and files before acting on them.
+Updated 2026-12-21 15:50 EST by the OpenCode GLM 5.4 orchestrator, session `ses_d65ab6622ffeh5sleEpYTmnhzJ`. Every claim was true then and may have changed. Check branches, commits and files before acting on them.
 
 ## Launch this session
 - New orchestrator: OpenCode in fish, `cd ~/coding/fondly; and opencode -m zai-coding-plan/glm-5.4 --prompt "Read docs/handoffs/2026-12-21-glm-orchestrator.md and do the first open action."`
-- Previous session: Claude Code, id `a3de62ad-d734-41c0-9c3f-7da0135fef0e`
+- Previous session: OpenCode, `ses_d65ab6622ffeh5sleEpYTmnhzJ`. The one before it was Claude Code, id `a3de62ad-d734-41c0-9c3f-7da0135fef0e`.
 - Working directory: `~/coding/fondly`
-- Reopen the previous session: `claude --resume a3de62ad-d734-41c0-9c3f-7da0135fef0e`, run from the folder named `PHOTOS` in `.local/paths.env`
+- Reopen the oldest session: `claude --resume a3de62ad-d734-41c0-9c3f-7da0135fef0e`, run from the folder named `PHOTOS` in `.local/paths.env`
 
 ## Goal and Done Criteria
 Goal: finish `plans/fondly.md` with GLM 5.4 orchestrating one worker (`opendesign/deepseek-v4.1-flash-eco`) at a time.
@@ -22,33 +22,39 @@ Goal: finish `plans/fondly.md` with GLM 5.4 orchestrating one worker (`opendesig
 
 ## Decisions
 - The user approved the plan revisions, one worker at a time, no worktrees, and a public repo.
+- The user agreed on 2026-12-21 that scrolling passes when the slowest 5% of frames take under 33 ms in both passes. This is now in C0 step 4.
 - Launch workers with the plan's command, not the `handoff-sa` script: the script skips `prompts/fondly-card.md`, which holds the no-push rule.
 
 ## Current State
-- `main` holds the contract stubs, which type-check. No card has started.
+- `main` holds the contract stubs, which type-check, and one later commit with the second spike results in the plan. No card has started.
 - Pushing to `origin` is disabled on purpose. The plan gives the orchestrator's push command.
-- The spike is in `.local/spike/` (ignored by Git). Its last build is `/tmp/claude-1000/s/622733363008/scratchpad/spike/target/release/spike`; a clean build takes about 6 minutes.
+- The spike source is in `.local/spike/` (ignored by Git). Its last build is `/tmp/claude-1000/s/622733363008/scratchpad/spike/target/release/spike`. It is under `/tmp`, so a reboot may remove it. A clean build takes about 6 minutes.
 
 ## Evidence and Failed Attempts
-- DC1 — open — four checks pass; scrolling and idle CPU do not. Numbers and causes are in C0 step 6 of the plan.
+- DC1 — open — four checks pass. Scrolling and idle CPU still have no valid pass.
+- Hidden display, 2026-12-21: every first pass has uploads over 8 ms (5 to 18, worst 26 to 106 ms) and every second pass has none. `SPIKE_AHEAD=1.5` gave the lower upload total for all three tile sizes. So `SPIKE_TILE=281 SPIKE_AHEAD=1.5` is the setting to test.
+- Real desktop, same day: **not valid**, because i3 reported the window `_NET_WM_STATE_HIDDEN` when the scroll ended. Without mailbox: 297 frames, median 6.8 ms, slowest 5% 70.5 ms, max 154.9 ms; 3 uploads over 8 ms, worst 92 ms; `Present` over 16 ms on 15 frames; `Redraw` over 16 ms on 72 frames. With `RUNE_PRESENT_MODE=mailbox`: 0 redraws, and the log shows the window hidden from its first frame. Idle CPU read 0.4% over 10 s, but a hidden window draws nothing, so it does not count. Numbers are in C0 step 6 of the plan.
+- Failure: desktop run invalid — Attempts: 1 — Cause: the window was hidden during the run, and the state was checked only once, at the end — Fix: `.local/spike/desktop-run.sh` samples the state every 0.5 s. It is written and passes `bash -n`, but has not been run.
+- Failure: spike exits with a segmentation fault — Attempts: 1 — Cause: `process::exit` with live threads, only with `SPIKE_HOLD=0` on Xvfb, after the last measurement line — Fix: none needed. `SPIKE_HOLD=20` exits 0.
+- Not done: `references/postmortems.md` in linux-config was not read for these two failures, because the context limit was near. The record exists only in the plan.
 - DC2 — open — not started.
 - DC3 — open — not started.
-- Failure: the grid drew no frames on the real desktop — Attempts: 3 — Cause: an old `DESKTOP_STARTUP_ID` made i3 open the window hidden — Fix: start it with `env -u DESKTOP_STARTUP_ID`.
-- Not run: the comparison in action 1. The user stopped it, with no reason given.
 
 ## Artifacts
 - [Plan](../../plans/fondly.md): cards, contract, budgets, progress.
 - [Orchestrator prompt](../../prompts/build-fondly.md) and [worker prompt](../../prompts/fondly-card.md).
+- `.local/spike/xvfb-matrix.sh BINARY [TILES] [AHEADS]`: hidden-display matrix. Run once; works.
+- `.local/spike/desktop-run.sh BINARY [TILE] [AHEAD] [VAR=value ...]`: one desktop run with idle CPU and hidden-window sampling. Not run yet.
 - `.local/paths.env`: private test folders. Never copy its values into tracked files.
 
 ## Blockers
 - C0 scrolling blocks S1 under the plan's own rule. S1 to S3 have no interface code, so they could run first, but only the user can relax that rule.
-- The plan gives no number for "scrolls smoothly". Proposed: slowest 5% of frames under 33 ms. The user has not agreed to it.
+- A valid desktop run needs the user to leave the spike window in front for about 30 s per run.
 
 ## Ordered Next Actions
-1. Owner: GLM — Action: on a hidden display (`Xvfb :84 -screen 0 3840x2160x24`), run the spike from bash after `. .local/paths.env`, with `DISPLAY=:84 RUNE_CPU_FIRST=off SPIKE_FAKE=1 SPIKE_MODE=grid SPIKE_HOLD=0 SPIKE_PATH="$BIG"`, for `SPIKE_TILE` 281, 512 and 640 and `SPIKE_AHEAD` 0.5 and 1.5 — Expected: a `first pass` line giving uploads over 8 ms — Stop if: no `pass` lines print. Ignore `present` times there; the fake screen makes them slow.
-2. Owner: GLM, after the user agrees — Action: run the best setting on the real desktop, with and without `RUNE_PRESENT_MODE=mailbox` (untested) — Expected: smooth scrolling and idle CPU under 0.5% — Stop if: neither helps; report, then follow C0 step 5.
-3. Owner: GLM — Action: launch S1 with the plan's command, rerun its done-check, read the diff, tick Progress, push — Expected: `N passed` covers the card's tests — Stop if: a second attempt fails.
+1. Owner: GLM — Action: ask the user for a desktop batch (one run, about 30 s, hard cap 45 s), then run `.local/spike/desktop-run.sh "<spike binary>" 281 1.5` — Expected: `hidden samples 0 of N`; a `scroll frames` line with p95 under 33 ms; idle CPU under 0.5% — Stop if: any sample is hidden (throw the run away), or p95 stays over 33 ms on a visible window. Then report the `stage` lines to the user and follow C0 step 5.
+2. Owner: GLM, in the same batch if the user agrees to a second run — Action: the same command with `RUNE_PRESENT_MODE=mailbox` at the end — Expected: redraws above 0 and a lower p95 — Stop if: 0 redraws on a visible window. Report the mode as unusable here.
+3. Owner: GLM — Action: when both open points pass, record the numbers in C0 step 6, tick C0 under Progress, then launch S1 with the plan's command, rerun its done-check, read the diff, tick Progress, push — Expected: `N passed` covers the card's tests — Stop if: a second attempt fails.
 4. Owner: GLM — Action: repeat action 3 for each later card, in table order.
 
 ## Suggested skills
@@ -56,4 +62,4 @@ Call these with the Skill tool:
 - `handoff-sa`: its checking and retry steps, not its launch script.
 - `context-handoff`: when a session nears its limit.
 - `postmortem-memory`: when a worker or check fails unexpectedly.
-- `caveman`: chat replies; the user's default style.
+- `caveman`: chat replies; the user's default style. orch 1 1214 eco

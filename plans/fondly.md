@@ -143,7 +143,7 @@ Workers commit locally and never push. The orchestrator pushes after reading the
    - one 4032x3024 image displays in full
    - one HEIC decodes
    - an idle window uses under 0.5% CPU over 10 s; if not, name the cause
-   - a `virtual_grid` of 312 tiles scrolls smoothly
+    - a `virtual_grid` of 312 tiles scrolls smoothly: the slowest 5% of frames take under 33 ms in both passes (number agreed by Kevin, 2026-12-21)
    - a 12 MP JPEG through `raster_rgba_contain` at 512 px takes 150 ms or less
 5. If only the JPEG time fails, **ask user** to install `libturbojpeg0-dev` and use the `turbojpeg` crate for scaled decoding. If the window or grid fails, switch to the fallback stack.
 6. Results on 2026-12-21, with the spike in `.local/spike/`:
@@ -151,6 +151,10 @@ Workers commit locally and never push. The orchestrator pushes after reading the
    - **Open, scrolling:** frames take 8 ms at the median but 83 ms or more for the slowest 5%, up to 222 ms. Two causes: the first upload of new tiles on the UI thread (up to 155 ms, gone on a second pass over the same tiles), and `Present` waits of up to 66 ms on 12 to 14 frames. Drawing 281 px tiles instead of 512 px cut the worst upload to 96 ms.
    - **Open, idle CPU:** 0.5% over 8 s in a visible window, which is the limit. Rune's `rune-gpu-warm` thread wakes about 100 times a second.
    - Rune draws nothing while i3 hides the window (`Skipped`, `Covered`), so every window measurement must first check that `_NET_WM_STATE` has no `_NET_WM_STATE_HIDDEN`.
+    - Second run, 2026-12-21, after the first handoff.
+    - Hidden display (`Xvfb :84`, script `.local/spike/xvfb-matrix.sh`), `SPIKE_TILE` 281, 512 and 640 by `SPIKE_AHEAD` 0.5 and 1.5: every first pass has uploads over 8 ms (5 to 18, worst 26 to 106 ms) and every second pass has none. `SPIKE_AHEAD=1.5` gave the lower upload total for all three tile sizes. With `SPIKE_HOLD=0` the spike exits with a segmentation fault after its last line, which does not affect the numbers.
+    - Real desktop, `SPIKE_TILE=281 SPIKE_AHEAD=1.5 SPIKE_HOLD=20`: **not valid.** i3 reported `_NET_WM_STATE_HIDDEN` for the window when the scroll ended. Without mailbox: 297 frames, median 6.8 ms, slowest 5% 70.5 ms, max 154.9 ms; 3 uploads over 8 ms, worst 92 ms; `Present` over 16 ms on 15 frames, worst 60 ms; `Redraw` over 16 ms on 72 frames, worst 148 ms. With `RUNE_PRESENT_MODE=mailbox`: 0 redraws. Idle CPU read 0.4% over 10 s in both runs (`rune-gpu-warm` wakes about 1,000 times in 10 s), but a hidden window draws nothing, so that does not count.
+    - Lesson: sample `_NET_WM_STATE` every half second during a desktop run, and keep the run only if no sample is hidden. `.local/spike/desktop-run.sh` does this; it is written but has not been run.
 7. When both open points pass, record the numbers here and tick C0 under Progress.
 
 ### S1: folder listing
