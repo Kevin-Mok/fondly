@@ -1,0 +1,18 @@
+[package]
+name = "fondly"
+version = "0.1.0"
+edition = "2024"
+description = "Fast native dark photo browser and viewer for Linux"
+license = "MIT"
+repository = "https://github.com/Kevin-Mok/fondly"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "893e5b5a5298a1bc47c9515e1919a74a85982417", features = ["heif"] }
+md5 = "0.8"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true
