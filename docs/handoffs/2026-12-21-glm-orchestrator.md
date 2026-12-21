@@ -26,7 +26,10 @@ Goal: finish `plans/fondly.md` with GLM 5.4 orchestrating one worker (`opendesig
 - Launch workers with the plan's command, not the `handoff-sa` script: the script skips `prompts/fondly-card.md`, which holds the no-push rule.
 
 ## Current State
-- `main` holds the contract stubs, which type-check, and one later commit with the second spike results in the plan. No card has started.
+- `main` holds the contract stubs, which type-check, and one later commit with the second spike results in the plan.
+- **S1 was launched** on 2026-12-21 at about 15:57 EST, in a detached `opencode run` with `opendesign/deepseek-v4.1-flash`. That ID is "DeepSeek V4.1 Flash (Go-Plus)" in `~/.config/opencode/opencode.json`; the user asked for it instead of eco. The log is `/tmp/opencode/s1-worker.log`. Nobody has checked the result.
+- The user's request to run the worker is taken as permission for S1 to S3 to start while C0 is open. The plan text still says otherwise; confirm with the user before S2.
+- First action for the next session: run `tail -n 40 /tmp/opencode/s1-worker.log`, `git log --oneline -3`, `git status --short` and `cargo test fsmodel`. Expected: a commit `feat: list folders and bookmarks` and `N passed` with N at least 6. Then read the diff, tick S1 under Progress with the commit and the `N passed` line, run `.local/leak-check.sh`, and push.
 - Pushing to `origin` is disabled on purpose. The plan gives the orchestrator's push command.
 - The spike source is in `.local/spike/` (ignored by Git). Its last build is `/tmp/claude-1000/s/622733363008/scratchpad/spike/target/release/spike`. It is under `/tmp`, so a reboot may remove it. A clean build takes about 6 minutes.
 
