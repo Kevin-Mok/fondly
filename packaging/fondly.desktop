@@ -1,0 +1,15 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=Fondly
+GenericName=Photo Browser
+Comment=Browse photo folders and view images full screen
+Exec=fondly %f
+TryExec=fondly
+Icon=fondly
+Terminal=false
+Categories=Graphics;Viewer;
+Keywords=photo;image;viewer;browser;gallery;
+MimeType=image/jpeg;image/png;image/webp;image/heic;image/heif;image/gif;image/bmp;video/mp4;video/quicktime;video/x-matroska;video/webm;video/x-m4v;
+StartupNotify=true
+StartupWMClass=fondly
