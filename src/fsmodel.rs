@@ -69,8 +69,11 @@ pub fn list(dir: &Path, sort: Sort) -> io::Result<(Vec<PathBuf>, Vec<Entry>)> {
     Ok((folders, entries))
 }
 
-/// Label and folder for each usable line of a GTK bookmarks file.
-pub fn bookmarks(file: &Path) -> Vec<(String, PathBuf)> {
+/// Label and folder for each usable line of a GTK bookmarks file, without touching any folder.
+///
+/// A folder on an automounted drive that is not connected can block for many seconds in
+/// `is_dir`, so this runs before the first frame and `missing_bookmark` runs after it.
+pub fn parse_bookmarks(file: &Path) -> Vec<(String, PathBuf)> {
     let Ok(text) = fs::read_to_string(file) else {
         return Vec::new();
     };
@@ -91,9 +94,6 @@ pub fn bookmarks(file: &Path) -> Vec<(String, PathBuf)> {
         let encoded = rest.strip_prefix("//").unwrap_or(rest);
         let decoded = String::from_utf8_lossy(&percent_decode(encoded.as_bytes())).into_owned();
         let path = PathBuf::from(decoded);
-        if !path.is_dir() {
-            continue;
-        }
         let label = if label.is_empty() {
             name_of(&path).to_string()
         } else {
@@ -102,6 +102,22 @@ pub fn bookmarks(file: &Path) -> Vec<(String, PathBuf)> {
         out.push((label, path));
     }
     out
+}
+
+/// True when the bookmark's folder cannot be entered.
+///
+/// Only call this off the UI thread: `is_dir` on an automounted drive that is not connected
+/// blocks in the kernel until the mount times out.
+pub fn missing_bookmark(dir: &Path) -> bool {
+    !dir.is_dir()
+}
+
+/// Label and folder for each usable line of a GTK bookmarks file whose folder exists.
+pub fn bookmarks(file: &Path) -> Vec<(String, PathBuf)> {
+    parse_bookmarks(file)
+        .into_iter()
+        .filter(|(_, dir)| !missing_bookmark(dir))
+        .collect()
 }
 
 fn name_of(path: &Path) -> &str {
@@ -484,5 +500,21 @@ mod tests {
         assert_eq!(found[0].1, pictures);
         assert_eq!(found[1].0, "Plain");
         assert_eq!(found[1].1, plain);
+    }
+
+    #[test]
+    fn parsing_keeps_a_bookmark_whose_folder_is_missing() {
+        let tmp = TempDir::new("parse");
+        let book = tmp.path().join("bookmarks");
+        let gone = tmp.path().join("Gone");
+        fs::write(&book, format!("file://{} Gone\n", gone.display())).expect("write bookmarks");
+
+        // Parsing touches no bookmarked folder, so it still returns this one.
+        let parsed = parse_bookmarks(&book);
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert_eq!(parsed[0].0, "Gone");
+        assert_eq!(parsed[0].1, gone);
+        assert!(missing_bookmark(&gone), "the check is what drops it");
+        assert!(!missing_bookmark(tmp.path()));
     }
 }

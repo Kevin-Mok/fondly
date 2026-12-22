@@ -10,10 +10,11 @@ use fondly::thumbs;
 use fondly::types::{Action, Entry, Kind, Screen, Slot, Sort, Want};
 use fondly::ui::{grid, theme, viewer};
 use fondly::zoom::{self, View};
-use rune::{App, AppSpec, Color, Cx, El, Tx, col, el, row, spacer, text};
+use rune::{App, AppHandle, AppSpec, Color, Cx, El, Tx, col, el, row, spacer, text};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 const USAGE: &str = "\
@@ -274,15 +275,12 @@ fn run_app(path: Option<PathBuf>, rune_args: Vec<String>, boot: Instant, bench: 
         state.selected = selected;
         state.entries = entries;
         state.subdirs = subdirs;
-        state.bookmarks = fsmodel::bookmarks(&bookmark_file());
-        let bookmarks: Vec<PathBuf> = state.bookmarks.iter().map(|(_, dir)| dir.clone()).collect();
-        let deep = deep_enough(
-            &dir,
-            state.root.as_deref(),
-            &bookmarks,
-            home_dir().as_deref(),
-        );
-        let loader = Loader::start(handle);
+        // Parsing only: a bookmarked folder on a missing automount must not hold up the window.
+        let bookmarks = fsmodel::parse_bookmarks(&bookmark_file());
+        state.bookmarks = bookmarks.clone();
+        let folders: Vec<PathBuf> = bookmarks.iter().map(|(_, dir)| dir.clone()).collect();
+        let deep = deep_enough(&dir, state.root.as_deref(), &folders, home_dir().as_deref());
+        let loader = Loader::start(handle.clone());
         loader.fill(state.dir.clone(), deep);
         state.loader = Some(loader);
         if let Some(file) = &file
@@ -291,11 +289,35 @@ fn run_app(path: Option<PathBuf>, rune_args: Vec<String>, boot: Instant, bench: 
             state.error = Some(format!("{}: not a photo or video", file.display()));
         }
         state.request();
+        check_bookmarks(handle, bookmarks);
         state
     })
     .args(rune_args)
     .on_key_capture(keys::on_key)
     .run();
+}
+
+/// Drops only the bookmark whose folder is `dead`, so a scene's made-up bookmarks survive.
+fn forget_bookmark(state: &mut State, dead: &Path) {
+    state.bookmarks.retain(|(_, folder)| folder != dead);
+}
+
+/// Checks each bookmark's folder one at a time, off the UI thread, and removes the missing ones
+/// as they are found, so one dead drive does not hold back the rest. The thread is never joined,
+/// so a folder blocked in the kernel cannot delay exit either.
+fn check_bookmarks(handle: AppHandle<State>, bookmarks: Vec<(String, PathBuf)>) {
+    if bookmarks.is_empty() {
+        return;
+    }
+    let _ = std::thread::spawn(move || {
+        for (_label, folder) in bookmarks {
+            if !fsmodel::missing_bookmark(&folder) {
+                continue;
+            }
+            let dead = folder;
+            handle.update(move |state, _tx| forget_bookmark(state, &dead));
+        }
+    });
 }
 
 /// One screen with the dialog and error over it. Each screen draws its own sidebar and chrome.
@@ -402,11 +424,33 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
+/// The two made-up bookmarks every scene shows, so no snapshot ever shows the user's own.
+fn scene_bookmarks() -> Vec<(String, PathBuf)> {
+    let base = fixtures();
+    vec![
+        ("Photos".to_string(), base.join("Photos")),
+        ("Trips".to_string(), base.join("Trips")),
+    ]
+}
+
+/// A fresh empty folder for the `empty` scene: a focus rescan lists it and stays empty.
+fn empty_scene_dir() -> PathBuf {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "fondly-empty-scene-{}-{}",
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create an empty folder for the scene");
+    dir
+}
+
 fn fill_from_disk(s: &mut State, dir: PathBuf) {
     let (subdirs, entries) = fsmodel::list(&dir, s.sort).expect("the fixtures folder is readable");
     s.dir = dir;
     s.subdirs = subdirs;
     s.entries = entries;
+    s.bookmarks = scene_bookmarks();
     s.selected = 0;
     s.screen = Screen::Grid;
     s.cell = zoom::DEFAULT_CELL;
@@ -523,6 +567,8 @@ fn scene_confirm_delete(s: &mut State) {
 
 fn scene_empty(s: &mut State) {
     scene_grid(s);
+    // The window sends Rescan when it gains focus, so point at a folder that is really empty.
+    s.dir = empty_scene_dir();
     s.entries.clear();
     s.subdirs.clear();
     s.selected = 0;
@@ -886,8 +932,59 @@ mod tests {
     fn the_empty_scene_has_no_entries() {
         let mut state = State::new(std::env::temp_dir());
         scene_empty(&mut state);
-        assert_eq!(state.dir, fixtures());
+        assert!(state.dir.starts_with(std::env::temp_dir()));
+        assert_ne!(state.dir, fixtures());
         assert!(state.entries.is_empty());
         assert!(state.subdirs.is_empty());
+    }
+
+    #[test]
+    fn the_empty_scene_stays_empty_when_the_window_rescans() {
+        let mut state = State::new(std::env::temp_dir());
+        scene_empty(&mut state);
+        // A window focus sends Rescan, which lists `dir` again.
+        let mut tx = Tx::default();
+        state.apply(Action::Rescan, &mut tx);
+        assert!(
+            state.entries.is_empty(),
+            "{:?}",
+            state
+                .entries
+                .iter()
+                .map(|e| e.name.as_ref())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(state.entries.len(), 0);
+    }
+
+    #[test]
+    fn every_scene_shows_made_up_bookmarks() {
+        for (name, scene) in scenes() {
+            let mut state = State::new(std::env::temp_dir());
+            scene(&mut state);
+            let labels: Vec<&str> = state
+                .bookmarks
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect();
+            assert_eq!(labels, ["Photos", "Trips"], "scene {name}");
+            assert!(
+                state
+                    .bookmarks
+                    .iter()
+                    .all(|(_, folder)| folder.starts_with(fixtures())),
+                "scene {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_bookmark_is_dropped_without_touching_the_scene_ones() {
+        let mut state = State::new(std::env::temp_dir());
+        state.bookmarks = scene_bookmarks();
+        let dead = std::env::temp_dir().join("fondly-bookmark-that-is-gone");
+        state.bookmarks.push(("Gone".into(), dead.clone()));
+        forget_bookmark(&mut state, &dead);
+        assert_eq!(state.bookmarks, scene_bookmarks());
     }
 }
