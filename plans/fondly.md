@@ -263,7 +263,7 @@ Tick a card only after the orchestrator has rerun its done-check and read its di
 
 - [ ] C0 spike: contract committed; scrolling and idle CPU open
 - [x] S1 folders — ce0d702, 8 passed
-- [ ] S2 cache
+- [x] S2 cache — 2649128, 13 passed
 - [ ] S3 zoom math
 - [ ] S4 loader
 - [ ] S4b state
