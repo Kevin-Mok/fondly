@@ -1,12 +1,35 @@
 //! App state and every change to it. Card S4b.
-use crate::loader::Loader;
-use crate::types::{Action, Entry, Screen, Slot, SlotKey, Sort};
-use crate::zoom::{DEFAULT_CELL, View};
-use rune::Tx;
-use std::collections::HashMap;
+use crate::loader::{Job, Loader};
+use crate::types::{Action, Entry, Screen, Slot, SlotKey, Sort, Want};
+use crate::zoom::{DEFAULT_CELL, MIN_CELL, View, actual_size, step, want_for, zoom_at};
+use rune::{TrashError, Tx};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const VIEWER_STEP: f32 = 1.2;
+/// The viewer never zooms past this.
+const VIEWER_MAX: f32 = 32.0;
+
+/// `$HOME`, read once per call so tests can pass their own.
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+/// A directory whose device differs from its parent's, such as `/proc` or a USB mount.
+fn is_mount_root(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    match (std::fs::metadata(dir), std::fs::metadata(parent)) {
+        (Ok(dir), Ok(parent)) => dir.dev() != parent.dev(),
+        _ => false,
+    }
+}
 
 pub struct State {
     /// The folder given on the command line, if any.
@@ -72,10 +95,1275 @@ impl State {
 
     /// Asks the loader for what the current screen needs, most urgent first.
     pub fn request(&self) {
-        todo!("S4b")
+        if let Some(loader) = &self.loader {
+            loader.replace(self.jobs());
+        }
     }
 
-    pub fn apply(&mut self, _action: Action, _tx: &mut Tx) {
-        todo!("S4b")
+    /// True when `dir` may be cached with its subfolders: at or below `root` or a bookmark.
+    ///
+    /// `$HOME`, `/` and mount roots never qualify, even as the root or a bookmark, and a root
+    /// or bookmark at `$HOME` or `/` does not make what is below it deep.
+    fn deep(&self, dir: &Path, home: &Path) -> bool {
+        if dir == Path::new("/") || dir == home || is_mount_root(dir) {
+            return false;
+        }
+        let contains =
+            |anchor: &Path| anchor != Path::new("/") && anchor != home && dir.starts_with(anchor);
+        self.root.as_deref().is_some_and(contains)
+            || self.bookmarks.iter().any(|(_, folder)| contains(folder))
+    }
+
+    fn grid_want(&self) -> Want {
+        want_for(self.cell, self.scale)
+    }
+
+    fn jobs(&self) -> Vec<Job> {
+        let mut out = Vec::new();
+        if self.entries.is_empty() {
+            return out;
+        }
+        let mut seen = HashSet::new();
+        let mut push = |path: &Arc<Path>, mtime: i64, kind: crate::types::Kind, want: Want| {
+            let key = (path.clone(), want);
+            if self.slots.contains_key(&key) || !seen.insert(key) {
+                return;
+            }
+            out.push(Job {
+                path: path.clone(),
+                mtime,
+                kind,
+                want,
+            });
+        };
+        match self.screen {
+            Screen::Grid => {
+                let want = self.grid_want();
+                let len = self.entries.len();
+                let start = self.visible.start.min(len);
+                let end = self.visible.end.min(len).max(start);
+                // Visible, then one screen ahead, then one screen behind: farther tiles would
+                // only be decoded and evicted again by the loader's off-screen budget.
+                let rows = end - start;
+                for e in &self.entries[start..end] {
+                    push(&e.path, e.mtime, e.kind, want);
+                }
+                let ahead_end = (end + rows).min(len);
+                for e in &self.entries[end..ahead_end] {
+                    push(&e.path, e.mtime, e.kind, want);
+                }
+                let behind_start = start.saturating_sub(rows);
+                for e in &self.entries[behind_start..start] {
+                    push(&e.path, e.mtime, e.kind, want);
+                }
+            }
+            Screen::Viewer => {
+                let len = self.entries.len();
+                let current = self.selected.min(len - 1);
+                let longest = self.win[0].max(self.win[1]);
+                let px = ((longest * self.scale).ceil() as u32).max(1);
+                let want = Want::Px(px);
+                let e = &self.entries[current];
+                push(&e.path, e.mtime, e.kind, want);
+                if current + 1 < len {
+                    let e = &self.entries[current + 1];
+                    push(&e.path, e.mtime, e.kind, want);
+                }
+                if current > 0 {
+                    let e = &self.entries[current - 1];
+                    push(&e.path, e.mtime, e.kind, want);
+                }
+                if self.view.zoom > 1.0 || self.actual_pending {
+                    let e = &self.entries[current];
+                    push(&e.path, e.mtime, e.kind, Want::Px(8192));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn apply(&mut self, action: Action, tx: &mut Tx) {
+        if self.confirm_delete.is_some()
+            && !matches!(
+                action,
+                Action::ConfirmDelete | Action::CancelDelete | Action::Rescan
+            )
+        {
+            return;
+        }
+        match action {
+            Action::ZoomIn => self.zoom(true),
+            Action::ZoomOut => self.zoom(false),
+            Action::ZoomReset => {
+                match self.screen {
+                    Screen::Grid => self.cell = DEFAULT_CELL,
+                    Screen::Viewer => {
+                        self.view = View {
+                            quarter_turns: self.view.quarter_turns,
+                            ..View::default()
+                        }
+                    }
+                }
+                self.request();
+            }
+            Action::ActualSize => self.actual_size(),
+            Action::Move(by) => self.move_by(by, tx),
+            Action::Row(rows) => self.move_by(rows.saturating_mul(self.cols as i32), tx),
+            Action::First => self.select(0, tx),
+            Action::Last => self.select(self.entries.len().saturating_sub(1), tx),
+            Action::Select(i) => self.select(i, tx),
+            Action::Open => self.open(tx),
+            Action::Back => self.back(tx),
+            Action::Parent => {
+                if let Some(parent) = self.dir.parent().map(Path::to_path_buf) {
+                    self.go(parent);
+                    let index = self.selected;
+                    self.select(index, tx);
+                }
+            }
+            Action::Go(dir) => self.go(dir),
+            Action::RotateCw => {
+                if self.screen == Screen::Viewer {
+                    self.view.quarter_turns = (self.view.quarter_turns + 1) % 4;
+                }
+            }
+            Action::RotateCcw => {
+                if self.screen == Screen::Viewer {
+                    self.view.quarter_turns = (self.view.quarter_turns + 3) % 4;
+                }
+            }
+            Action::FullScreen => tx.toggle_full_screen(),
+            Action::Sidebar => self.sidebar = !self.sidebar,
+            Action::AskDelete => {
+                if let Some(e) = self.entries.get(self.selected) {
+                    self.confirm_delete = Some(e.path.clone());
+                }
+            }
+            Action::ConfirmDelete => self.confirm_delete(tx),
+            Action::CancelDelete => self.confirm_delete = None,
+            Action::SetSort(sort) => self.set_sort(sort),
+            Action::Rescan => self.rescan(),
+        }
+    }
+
+    fn zoom(&mut self, up: bool) {
+        match self.screen {
+            Screen::Grid => {
+                let max = self.grid_w.max(MIN_CELL);
+                self.cell = step(self.cell, up, max);
+            }
+            Screen::Viewer => {
+                let step = if up { VIEWER_STEP } else { 1.0 / VIEWER_STEP };
+                let zoom = (self.view.zoom * step).clamp(1.0, VIEWER_MAX);
+                // Zoom about the window centre at the factor the clamp allows.
+                let factor = zoom / self.view.zoom;
+                if let Some(img) = self.image_size() {
+                    let centre = [self.win[0] / 2.0, self.win[1] / 2.0];
+                    let next = zoom_at(self.view, factor, centre, self.win, img);
+                    self.view = if next.zoom < 1.0 {
+                        View {
+                            quarter_turns: self.view.quarter_turns,
+                            ..View::default()
+                        }
+                    } else {
+                        next
+                    };
+                } else {
+                    self.view.zoom = zoom;
+                    if zoom == 1.0 {
+                        self.view.pan = [0.0, 0.0];
+                    } else {
+                        self.view.pan = [self.view.pan[0] * factor, self.view.pan[1] * factor];
+                    }
+                }
+            }
+        }
+        self.request();
+    }
+
+    /// The largest loaded image size for the selected photo, for zooming about the centre.
+    fn image_size(&self) -> Option<[f32; 2]> {
+        let path = &self.entries.get(self.selected)?.path;
+        let mut best: Option<(u32, [f32; 2])> = None;
+        for ((p, _), slot) in &self.slots {
+            if p != path {
+                continue;
+            }
+            if let Slot::Ready(pixels) = slot {
+                let (w, h) = pixels.size();
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                let longest = w.max(h);
+                if best.is_none_or(|(side, _)| longest > side) {
+                    best = Some((longest, [w as f32, h as f32]));
+                }
+            }
+        }
+        best.map(|(_, size)| size)
+    }
+
+    fn full_size(&self) -> Option<[f32; 2]> {
+        let e = self.entries.get(self.selected)?;
+        match self.slots.get(&(e.path.clone(), Want::Px(8192)))? {
+            Slot::Ready(pixels) => {
+                let (w, h) = pixels.size();
+                (w > 0 && h > 0).then_some([w as f32, h as f32])
+            }
+            Slot::Failed(_) => None,
+        }
+    }
+
+    fn actual_size(&mut self) {
+        if self.screen != Screen::Viewer {
+            return;
+        }
+        if let Some(img) = self.full_size() {
+            self.view = actual_size(self.view, self.win, img, self.scale);
+            self.actual_pending = false;
+        } else {
+            self.actual_pending = true;
+        }
+        self.request();
+    }
+
+    /// A loader delivery for `key` arrived. Applies a pending ActualSize request.
+    ///
+    /// The loader must call this after inserting `key` into `State::slots`.
+    pub fn note_slot(&mut self, key: &SlotKey) {
+        if !self.actual_pending || self.screen != Screen::Viewer || key.1 != Want::Px(8192) {
+            return;
+        }
+        let Some(e) = self.entries.get(self.selected) else {
+            return;
+        };
+        if e.path != key.0 {
+            return;
+        }
+        if matches!(self.slots.get(key), Some(Slot::Failed(_))) {
+            // Waiting forever would leave 100% stuck off.
+            self.actual_pending = false;
+            return;
+        }
+        if let Some(img) = self.full_size() {
+            self.view = actual_size(self.view, self.win, img, self.scale);
+            self.actual_pending = false;
+            self.request();
+        }
+    }
+
+    fn move_by(&mut self, by: i32, tx: &mut Tx) {
+        let before = self.selected;
+        let last = self.entries.len().saturating_sub(1);
+        let next = if by >= 0 {
+            self.selected.saturating_add(by as usize).min(last)
+        } else {
+            self.selected.saturating_sub(by.unsigned_abs() as usize)
+        };
+        self.selected = next.min(last);
+        self.after_navigation(before, tx);
+    }
+
+    fn select(&mut self, index: usize, tx: &mut Tx) {
+        let before = self.selected;
+        let last = self.entries.len().saturating_sub(1);
+        self.selected = index.min(last);
+        self.after_navigation(before, tx);
+    }
+
+    fn after_navigation(&mut self, before: usize, tx: &mut Tx) {
+        if self.screen == Screen::Viewer {
+            self.actual_pending = false;
+            self.view = View::default();
+            self.prune_px();
+        }
+        self.request();
+        // Keep the selected tile on screen, with the same key `Back` reveals.
+        if self.screen == Screen::Grid
+            && self.selected != before
+            && let Some(e) = self.entries.get(self.selected)
+        {
+            tx.scroll_into_view(e.path.to_string_lossy().into_owned());
+        }
+    }
+
+    /// Keeps `Px` slots only for the current photo and its neighbours.
+    fn prune_px(&mut self) {
+        let keep: Vec<Arc<Path>> = if self.entries.is_empty() {
+            Vec::new()
+        } else {
+            let len = self.entries.len();
+            let first = self.selected.saturating_sub(1);
+            let last = (self.selected + 1).min(len - 1);
+            self.entries[first..=last]
+                .iter()
+                .map(|e| e.path.clone())
+                .collect()
+        };
+        self.slots.retain(|(path, want), _| {
+            !matches!(want, Want::Px(_)) || keep.iter().any(|kept| kept == path)
+        });
+    }
+
+    fn drop_px(&mut self) {
+        self.slots
+            .retain(|(_, want), _| !matches!(want, Want::Px(_)));
+    }
+
+    fn open(&mut self, tx: &mut Tx) {
+        let Some(e) = self.entries.get(self.selected) else {
+            return;
+        };
+        match e.kind {
+            crate::types::Kind::Image => {
+                self.screen = Screen::Viewer;
+                self.actual_pending = false;
+                self.view = View::default();
+                self.request();
+            }
+            crate::types::Kind::Video => {
+                let path = e.path.clone();
+                if let Err(error) = tx.open_path(path.as_ref()) {
+                    self.error = Some(format!("couldn't open {}: {error}", path.display()));
+                }
+            }
+        }
+    }
+
+    fn back(&mut self, tx: &mut Tx) {
+        if self.screen != Screen::Viewer {
+            return;
+        }
+        self.screen = Screen::Grid;
+        self.actual_pending = false;
+        self.drop_px();
+        self.request();
+        if let Some(e) = self.entries.get(self.selected) {
+            tx.scroll_into_view(e.path.to_string_lossy().into_owned());
+        }
+    }
+
+    fn go(&mut self, dir: PathBuf) {
+        match crate::fsmodel::list(&dir, self.sort) {
+            Ok((subdirs, entries)) => {
+                self.dir = dir;
+                self.subdirs = subdirs;
+                self.entries = entries;
+                self.screen = Screen::Grid;
+                self.selected = 0;
+                self.slots.clear();
+                self.actual_pending = false;
+                self.confirm_delete = None;
+                self.error = None;
+                let home = home_dir();
+                let deep = self.deep(&self.dir, &home);
+                if let Some(loader) = &self.loader {
+                    loader.fill(self.dir.clone(), deep);
+                }
+                self.request();
+            }
+            Err(error) => {
+                self.error = Some(format!("{}: {error}", dir.display()));
+            }
+        }
+    }
+
+    fn set_sort(&mut self, sort: Sort) {
+        if sort == self.sort {
+            return;
+        }
+        let selected = self.entries.get(self.selected).map(|e| e.path.clone());
+        match crate::fsmodel::list(&self.dir, sort) {
+            Ok((subdirs, entries)) => {
+                self.sort = sort;
+                self.subdirs = subdirs;
+                self.entries = entries;
+                self.selected = selected
+                    .and_then(|path| self.entries.iter().position(|e| e.path == path))
+                    .unwrap_or(self.selected)
+                    .min(self.entries.len().saturating_sub(1));
+                self.request();
+            }
+            Err(error) => {
+                self.error = Some(format!("{}: {error}", self.dir.display()));
+            }
+        }
+    }
+
+    fn rescan(&mut self) {
+        let selected = self.entries.get(self.selected).map(|e| e.path.clone());
+        let old: HashMap<Arc<Path>, i64> = self
+            .entries
+            .iter()
+            .map(|e| (e.path.clone(), e.mtime))
+            .collect();
+        match crate::fsmodel::list(&self.dir, self.sort) {
+            Ok((subdirs, entries)) => {
+                self.subdirs = subdirs;
+                self.entries = entries;
+                let new: HashMap<Arc<Path>, i64> = self
+                    .entries
+                    .iter()
+                    .map(|e| (e.path.clone(), e.mtime))
+                    .collect();
+                self.selected = selected
+                    .and_then(|path| self.entries.iter().position(|e| e.path == path))
+                    .unwrap_or(self.selected)
+                    .min(self.entries.len().saturating_sub(1));
+                self.slots
+                    .retain(|(path, _), _| match (old.get(path), new.get(path)) {
+                        (Some(before), Some(now)) => before == now,
+                        _ => false,
+                    });
+                if self
+                    .confirm_delete
+                    .as_ref()
+                    .is_some_and(|confirm| !new.contains_key(confirm))
+                {
+                    self.confirm_delete = None;
+                }
+                self.error = None;
+                self.request();
+            }
+            Err(error) => {
+                self.error = Some(format!("{}: {error}", self.dir.display()));
+            }
+        }
+    }
+
+    fn confirm_delete(&mut self, tx: &mut Tx) {
+        let Some(path) = self.confirm_delete.take() else {
+            return;
+        };
+        let argument = path.clone();
+        let shown = path.display().to_string();
+        if let Err(error) = tx
+            .trash_paths([argument.as_ref()], move |state: &mut State, result, _| {
+                state.trash_result(&path, result)
+            })
+        {
+            self.error = Some(format!("couldn't move {shown} to Trash: {error}"));
+        }
+    }
+
+    fn trash_result(&mut self, path: &Arc<Path>, result: Result<(), TrashError>) {
+        match result {
+            Ok(()) => {
+                self.slots.retain(|(slot, _), _| slot != path);
+                if let Some(index) = self.entries.iter().position(|e| e.path == *path) {
+                    self.entries.remove(index);
+                    self.selected = index.min(self.entries.len().saturating_sub(1));
+                    self.request();
+                }
+            }
+            Err(error) => {
+                self.error = Some(format!(
+                    "couldn't move {} to Trash: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Kind, Tier, Want};
+    use rune::{Pixels, TrashError};
+    use std::fs;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut p = std::env::temp_dir();
+            p.push(format!("fondly-s4b-{}-{}-{}", std::process::id(), tag, n));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).expect("create temp dir");
+            TempDir(p)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn file(&self, name: &str, secs: u64) -> PathBuf {
+            let p = self.0.join(name);
+            fs::write(&p, vec![0u8; 3]).expect("write temp file");
+            set_mtime(&p, secs);
+            p
+        }
+
+        fn dir(&self, name: &str) -> PathBuf {
+            let p = self.0.join(name);
+            fs::create_dir_all(&p).expect("create temp dir");
+            p
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open temp file");
+        let t = UNIX_EPOCH + Duration::from_secs(secs);
+        f.set_times(fs::FileTimes::new().set_modified(t))
+            .expect("set mtime");
+    }
+
+    fn load(s: &mut State, dir: &Path) {
+        let mut tx = Tx::default();
+        s.apply(Action::Go(dir.to_path_buf()), &mut tx);
+    }
+
+    fn names(s: &State) -> Vec<&str> {
+        s.entries.iter().map(|e| &*e.name).collect()
+    }
+
+    fn path_named(s: &State, name: &str) -> Arc<Path> {
+        s.entries
+            .iter()
+            .find(|e| &*e.name == name)
+            .unwrap_or_else(|| panic!("no entry {name}"))
+            .path
+            .clone()
+    }
+
+    fn full_key(s: &State) -> SlotKey {
+        let e = &s.entries[s.selected];
+        (e.path.clone(), Want::Px(8192))
+    }
+
+    fn ready(w: u32, h: u32) -> Slot {
+        Slot::Ready(Pixels::from_rgba(
+            w,
+            h,
+            vec![255u8; (w as usize) * (h as usize) * 4],
+        ))
+    }
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.001
+    }
+
+    #[test]
+    fn go_lists_folder_and_selects_the_first_item() {
+        let tmp = TempDir::new("go");
+        for (i, n) in ["a.jpg", "b.jpg", "c.jpg"].iter().enumerate() {
+            tmp.file(n, 1_700_000_100 + i as u64);
+        }
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        assert_eq!(names(&s), ["a.jpg", "b.jpg", "c.jpg"]);
+        assert_eq!(s.selected, 0);
+        assert!(s.error.is_none());
+    }
+
+    #[test]
+    fn go_failure_keeps_the_folder_and_sets_an_error() {
+        let tmp = TempDir::new("go-bad");
+        tmp.file("a.jpg", 1_700_000_100);
+        let mut s = State::new(tmp.path().to_path_buf());
+        load(&mut s, tmp.path());
+        let entries: Vec<String> = names(&s).into_iter().map(String::from).collect();
+        let missing = tmp.path().join("missing");
+        let mut tx = Tx::default();
+        s.apply(Action::Go(missing.clone()), &mut tx);
+        assert_eq!(s.dir, tmp.path());
+        assert_eq!(names(&s), entries);
+        let error = s.error.as_deref().expect("error set");
+        assert!(error.contains("missing"), "{error}");
+        assert_eq!(s.slots.len(), 0);
+    }
+
+    #[test]
+    fn deep_only_at_or_below_root_or_a_bookmark() {
+        let tmp = TempDir::new("deep");
+        let root = tmp.dir("root");
+        let other = tmp.dir("other");
+        let under = tmp.dir("root/inner");
+        let home = Path::new("/h/example");
+        let mut s = State::new(root.clone());
+        s.root = Some(root.clone());
+        s.bookmarks = vec![("other".into(), other.clone())];
+        assert!(s.deep(&root, home));
+        assert!(s.deep(&under, home));
+        assert!(!s.deep(tmp.path(), home));
+        assert!(s.deep(&other, home));
+        let inside = other.join("inside");
+        assert!(s.deep(&inside, home));
+    }
+
+    #[test]
+    fn deep_is_false_at_home_slash_and_mount_roots() {
+        let home = Path::new("/h/example");
+        let photos = home.join("photos");
+        let mut s = State::new(home.to_path_buf());
+        s.root = Some(home.to_path_buf());
+        assert!(!s.deep(home, home), "HOME is never deep, even as the root");
+        assert!(
+            !s.deep(&photos, home),
+            "a root at HOME does not make below deep"
+        );
+        s.root = None;
+        s.bookmarks = vec![("home".into(), home.to_path_buf())];
+        assert!(
+            !s.deep(home, home),
+            "HOME is never deep, even as a bookmark"
+        );
+        assert!(
+            !s.deep(&photos, home),
+            "a bookmark at HOME does not make below deep"
+        );
+
+        let root_dir = Path::new("/");
+        let mut s = State::new(root_dir.to_path_buf());
+        s.root = Some(root_dir.to_path_buf());
+        assert!(!s.deep(root_dir, home), "/ is never deep, even as the root");
+        assert!(
+            !s.deep(Path::new("/tmp"), home),
+            "a root at / does not make below deep"
+        );
+        s.root = None;
+        s.bookmarks = vec![("root".into(), root_dir.to_path_buf())];
+        assert!(
+            !s.deep(Path::new("/tmp"), home),
+            "a bookmark at / does not make below deep"
+        );
+
+        let mount = Path::new("/proc");
+        let below = mount.join("sys");
+        let mut s = State::new(mount.to_path_buf());
+        s.root = Some(mount.to_path_buf());
+        assert!(
+            !s.deep(mount, home),
+            "a mount root is not deep, even as the root"
+        );
+        assert!(
+            s.deep(&below, home),
+            "below a mount root that is the root stays deep"
+        );
+        s.root = None;
+        s.bookmarks = vec![("mount".into(), mount.to_path_buf())];
+        assert!(
+            !s.deep(mount, home),
+            "a mount root is not deep, even as a bookmark"
+        );
+        assert!(
+            s.deep(&below, home),
+            "below a mount root that is a bookmark stays deep"
+        );
+    }
+
+    #[test]
+    fn parent_goes_up_and_clamps_the_selection() {
+        let tmp = TempDir::new("parent");
+        let inner = tmp.dir("inner");
+        for (i, n) in ["a.jpg", "b.jpg", "c.jpg"].iter().enumerate() {
+            tmp.file(n, 1_700_000_100 + i as u64);
+            fs::write(inner.join(n), vec![0u8; 3]).expect("write");
+        }
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, &inner);
+        s.selected = 2;
+        let mut tx = Tx::default();
+        s.apply(Action::Parent, &mut tx);
+        assert_eq!(s.dir, tmp.path());
+        assert!(s.selected < s.entries.len().max(1));
+    }
+
+    #[test]
+    fn move_and_row_clamp_and_never_wrap() {
+        let tmp = TempDir::new("move");
+        for (i, n) in ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]
+            .iter()
+            .enumerate()
+        {
+            tmp.file(n, 1_700_000_100 + i as u64);
+        }
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        let mut tx = Tx::default();
+        s.apply(Action::Move(-1), &mut tx);
+        assert_eq!(s.selected, 0);
+        s.apply(Action::Move(1), &mut tx);
+        assert_eq!(s.selected, 1);
+        s.apply(Action::Move(100), &mut tx);
+        assert_eq!(s.selected, 4);
+        s.apply(Action::Move(-100), &mut tx);
+        assert_eq!(s.selected, 0);
+        s.cols = 2;
+        s.apply(Action::Row(-1), &mut tx);
+        assert_eq!(s.selected, 0);
+        s.apply(Action::Row(1), &mut tx);
+        assert_eq!(s.selected, 2);
+        s.apply(Action::Row(1), &mut tx);
+        assert_eq!(s.selected, 4);
+    }
+
+    #[test]
+    fn first_last_and_select_clamp() {
+        let tmp = TempDir::new("first-last");
+        for (i, n) in ["a.jpg", "b.jpg", "c.jpg"].iter().enumerate() {
+            tmp.file(n, 1_700_000_100 + i as u64);
+        }
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        let mut tx = Tx::default();
+        s.apply(Action::Last, &mut tx);
+        assert_eq!(s.selected, 2);
+        s.apply(Action::First, &mut tx);
+        assert_eq!(s.selected, 0);
+        s.apply(Action::Select(99), &mut tx);
+        assert_eq!(s.selected, 2);
+        s.apply(Action::Select(0), &mut tx);
+        assert_eq!(s.selected, 0);
+    }
+
+    #[test]
+    fn grid_navigation_scrolls_the_selected_tile_into_view() {
+        let tmp = TempDir::new("scroll");
+        for (i, n) in ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]
+            .iter()
+            .enumerate()
+        {
+            tmp.file(n, 1_700_000_100 + i as u64);
+        }
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.cols = 2;
+        for action in [
+            Action::Move(1),
+            Action::Row(1),
+            Action::First,
+            Action::Last,
+            Action::Select(2),
+        ] {
+            let mut tx = Tx::default();
+            s.apply(action, &mut tx);
+            let key = s.entries[s.selected].path.to_string_lossy().into_owned();
+            let reveal = tx
+                .cold()
+                .and_then(|cold| cold.scroll_to.last())
+                .expect("scrolls the selected tile");
+            assert_eq!(reveal.key, key, "same key Back uses");
+        }
+    }
+
+    #[test]
+    fn viewer_moves_reset_the_view_and_drop_far_px_slots() {
+        let tmp = TempDir::new("viewer-move");
+        for (i, n) in ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]
+            .iter()
+            .enumerate()
+        {
+            tmp.file(n, 1_700_000_100 + i as u64);
+        }
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.screen = Screen::Viewer;
+        s.selected = 2;
+        s.view = View {
+            zoom: 2.0,
+            pan: [10.0, 10.0],
+            quarter_turns: 1,
+        };
+        for i in 0..5 {
+            let path = s.entries[i].path.clone();
+            s.slots
+                .insert((path, Want::Px(2000)), Slot::Failed("slot".into()));
+        }
+        let thumb = (s.entries[0].path.clone(), Want::Thumb(Tier::Large));
+        s.slots.insert(thumb.clone(), Slot::Failed("thumb".into()));
+        let mut tx = Tx::default();
+        s.apply(Action::Move(1), &mut tx);
+        assert_eq!(s.selected, 3);
+        assert_eq!(s.view, View::default());
+        assert!(s.slots.contains_key(&thumb), "thumb slots stay");
+        for i in [0, 1] {
+            let path = s.entries[i].path.clone();
+            assert!(!s.slots.contains_key(&(path, Want::Px(2000))));
+        }
+        for i in 2..5 {
+            let path = s.entries[i].path.clone();
+            assert!(s.slots.contains_key(&(path, Want::Px(2000))));
+        }
+    }
+
+    #[test]
+    fn grid_zoom_steps_and_clamps_then_resets() {
+        let mut s = State::new(PathBuf::from("/tmp"));
+        s.grid_w = 1_000.0;
+        s.cell = DEFAULT_CELL;
+        let mut tx = Tx::default();
+        s.apply(Action::ZoomIn, &mut tx);
+        assert!(approx(s.cell, 240.0), "{}", s.cell);
+        s.apply(Action::ZoomOut, &mut tx);
+        assert!(approx(s.cell, 200.0), "{}", s.cell);
+        for _ in 0..20 {
+            s.apply(Action::ZoomIn, &mut tx);
+        }
+        assert!(s.cell <= 1_000.0);
+        s.apply(Action::ZoomReset, &mut tx);
+        assert_eq!(s.cell, DEFAULT_CELL);
+    }
+
+    #[test]
+    fn viewer_zoom_in_out_and_reset() {
+        let tmp = TempDir::new("viewer-zoom");
+        tmp.file("a.jpg", 1_700_000_100);
+        let mut s = State::new(tmp.path().to_path_buf());
+        load(&mut s, tmp.path());
+        s.scale = 1.0;
+        s.win = [500.0, 400.0];
+        s.screen = Screen::Viewer;
+        let path = s.entries[0].path.clone();
+        s.slots.insert((path, Want::Px(1000)), ready(1000, 800));
+        let mut tx = Tx::default();
+        s.apply(Action::ZoomIn, &mut tx);
+        assert!(s.view.zoom > 1.0, "{}", s.view.zoom);
+        s.apply(Action::ZoomOut, &mut tx);
+        assert!(approx(s.view.zoom, 1.0), "{}", s.view.zoom);
+        s.apply(Action::ZoomOut, &mut tx);
+        assert!(approx(s.view.zoom, 1.0), "{}", s.view.zoom);
+        s.apply(Action::ZoomIn, &mut tx);
+        s.apply(Action::ZoomReset, &mut tx);
+        assert!(approx(s.view.zoom, 1.0), "{}", s.view.zoom);
+        assert_eq!(s.view.pan, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn actual_size_uses_the_full_size_slot() {
+        let tmp = TempDir::new("actual");
+        tmp.file("a.jpg", 1_700_000_100);
+        let mut s = State::new(tmp.path().to_path_buf());
+        load(&mut s, tmp.path());
+        s.screen = Screen::Viewer;
+        s.scale = 2.0;
+        s.win = [500.0, 300.0];
+        let key = full_key(&s);
+        s.slots.insert(key, ready(1000, 800));
+        let mut tx = Tx::default();
+        s.apply(Action::ActualSize, &mut tx);
+        assert!(!s.actual_pending);
+        assert_eq!(s.view.pan, [0.0, 0.0]);
+        let fit = (500.0f32 / 1000.0).min(300.0 / 800.0);
+        assert!(approx(s.view.zoom * fit * 2.0, 1.0), "{}", s.view.zoom);
+    }
+
+    #[test]
+    fn actual_size_waits_for_the_full_size_photo() {
+        let tmp = TempDir::new("actual-pending");
+        tmp.file("a.jpg", 1_700_000_100);
+        let mut s = State::new(tmp.path().to_path_buf());
+        load(&mut s, tmp.path());
+        s.screen = Screen::Viewer;
+        s.scale = 2.0;
+        s.win = [500.0, 300.0];
+        let mut tx = Tx::default();
+        s.apply(Action::ActualSize, &mut tx);
+        assert!(s.actual_pending, "waits for the original");
+        assert!(approx(s.view.zoom, 1.0));
+        let key = full_key(&s);
+        s.slots.insert(key.clone(), ready(1000, 800));
+        s.note_slot(&key);
+        assert!(!s.actual_pending);
+        let fit = (500.0f32 / 1000.0).min(300.0 / 800.0);
+        assert!(approx(s.view.zoom * fit * 2.0, 1.0));
+    }
+
+    #[test]
+    fn a_failed_original_clears_actual_pending() {
+        let tmp = TempDir::new("actual-failed");
+        tmp.file("a.jpg", 1_700_000_100);
+        let mut s = State::new(tmp.path().to_path_buf());
+        load(&mut s, tmp.path());
+        s.screen = Screen::Viewer;
+        s.scale = 2.0;
+        s.win = [500.0, 300.0];
+        let mut tx = Tx::default();
+        s.apply(Action::ActualSize, &mut tx);
+        assert!(s.actual_pending, "waits for the original");
+        let key = full_key(&s);
+        s.slots.insert(key.clone(), Slot::Failed("broken".into()));
+        s.note_slot(&key);
+        assert!(!s.actual_pending, "a failure ends the wait");
+    }
+
+    #[test]
+    fn viewer_zoom_stops_at_thirty_two_when_the_size_is_known() {
+        let tmp = TempDir::new("viewer-max");
+        tmp.file("a.jpg", 1_700_000_100);
+        let mut s = State::new(tmp.path().to_path_buf());
+        load(&mut s, tmp.path());
+        s.screen = Screen::Viewer;
+        s.scale = 1.0;
+        s.win = [500.0, 400.0];
+        let path = s.entries[0].path.clone();
+        s.slots.insert((path, Want::Px(1000)), ready(1000, 800));
+        let mut tx = Tx::default();
+        for _ in 0..60 {
+            s.apply(Action::ZoomIn, &mut tx);
+        }
+        assert!(s.view.zoom <= 32.001, "{}", s.view.zoom);
+        assert!(s.view.zoom > 31.0, "{}", s.view.zoom);
+    }
+
+    #[test]
+    fn open_enters_the_viewer_for_images_and_opens_videos_externally() {
+        let tmp = TempDir::new("open");
+        tmp.file("a.jpg", 1_700_000_100);
+        tmp.file("b.mp4", 1_700_000_101);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        let mut tx = Tx::default();
+        s.apply(Action::Open, &mut tx);
+        assert_eq!(s.screen, Screen::Viewer);
+        assert_eq!(s.view, View::default());
+        assert!(tx.cold().is_none(), "no external open for an image");
+        s.apply(Action::Back, &mut tx);
+        s.apply(Action::Move(1), &mut tx);
+        assert_eq!(s.entries[s.selected].kind, Kind::Video);
+        let mut tx = Tx::default();
+        s.apply(Action::Open, &mut tx);
+        assert_eq!(s.screen, Screen::Grid, "videos stay in the grid");
+        assert!(tx.cold().is_some(), "the video was opened externally");
+    }
+
+    #[test]
+    fn back_returns_to_the_grid_and_keeps_only_thumb_slots() {
+        let tmp = TempDir::new("back");
+        tmp.file("a.jpg", 1_700_000_100);
+        let mut s = State::new(tmp.path().to_path_buf());
+        load(&mut s, tmp.path());
+        s.screen = Screen::Viewer;
+        let path = s.entries[0].path.clone();
+        s.slots
+            .insert((path.clone(), Want::Px(2000)), Slot::Failed("px".into()));
+        s.slots.insert(
+            (path, Want::Thumb(Tier::Large)),
+            Slot::Failed("thumb".into()),
+        );
+        let mut tx = Tx::default();
+        s.apply(Action::Back, &mut tx);
+        assert_eq!(s.screen, Screen::Grid);
+        assert_eq!(s.slots.len(), 1);
+        assert!(tx.cold().is_some(), "scrolls to the selected tile");
+    }
+
+    #[test]
+    fn set_sort_keeps_the_same_file_selected() {
+        let tmp = TempDir::new("sort");
+        tmp.file("a.jpg", 1_700_000_100);
+        tmp.file("b.jpg", 1_700_000_101);
+        tmp.file("c.jpg", 1_700_000_102);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.selected = 1;
+        let selected = s.entries[1].path.clone();
+        let mut tx = Tx::default();
+        s.apply(Action::SetSort(Sort::DateDesc), &mut tx);
+        assert_eq!(s.sort, Sort::DateDesc);
+        assert_eq!(s.entries[s.selected].path, selected);
+        assert_eq!(&*s.entries[s.selected].name, "b.jpg");
+    }
+
+    #[test]
+    fn ask_delete_needs_a_selected_file() {
+        let tmp = TempDir::new("ask-empty");
+        let mut s = State::new(tmp.path().to_path_buf());
+        load(&mut s, tmp.path());
+        let mut tx = Tx::default();
+        s.apply(Action::AskDelete, &mut tx);
+        assert!(s.confirm_delete.is_none());
+    }
+
+    #[test]
+    fn ask_delete_stores_the_selected_path() {
+        let tmp = TempDir::new("ask");
+        tmp.file("a.jpg", 1_700_000_100);
+        tmp.file("b.jpg", 1_700_000_101);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.selected = 1;
+        let mut tx = Tx::default();
+        s.apply(Action::AskDelete, &mut tx);
+        assert_eq!(s.confirm_delete.as_deref(), Some(&*s.entries[1].path));
+    }
+
+    #[test]
+    fn the_dialog_ignores_everything_but_confirm_cancel_and_rescan() {
+        let tmp = TempDir::new("dialog");
+        tmp.file("a.jpg", 1_700_000_100);
+        tmp.file("b.jpg", 1_700_000_101);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.selected = 1;
+        let mut tx = Tx::default();
+        s.apply(Action::AskDelete, &mut tx);
+        let confirm = s.confirm_delete.clone().expect("dialog");
+        let dir = s.dir.clone();
+        let cell = s.cell;
+        let sidebar = s.sidebar;
+        s.apply(Action::Move(-1), &mut tx);
+        s.apply(Action::Go(tmp.dir("other")), &mut tx);
+        s.apply(Action::Sidebar, &mut tx);
+        s.apply(Action::ZoomIn, &mut tx);
+        s.apply(Action::FullScreen, &mut tx);
+        assert_eq!(s.selected, 1);
+        assert_eq!(s.dir, dir);
+        assert_eq!(s.cell, cell);
+        assert_eq!(s.sidebar, sidebar);
+        assert_eq!(s.confirm_delete, Some(confirm));
+        s.apply(Action::CancelDelete, &mut tx);
+        assert!(s.confirm_delete.is_none());
+    }
+
+    #[test]
+    fn confirm_delete_uses_the_stored_path_after_a_reorder() {
+        let tmp = TempDir::new("confirm");
+        tmp.file("a.jpg", 1_700_000_100);
+        tmp.file("b.jpg", 1_700_000_101);
+        tmp.file("c.jpg", 1_700_000_102);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.selected = 1;
+        let mut tx = Tx::default();
+        s.apply(Action::AskDelete, &mut tx);
+        let b = path_named(&s, "b.jpg");
+        assert_eq!(s.confirm_delete.as_deref(), Some(&*b));
+        tmp.file("0.jpg", 1_700_000_099);
+        s.apply(Action::Rescan, &mut tx);
+        assert_eq!(&*s.entries[s.selected].name, "b.jpg");
+        s.apply(Action::ConfirmDelete, &mut tx);
+        assert!(s.confirm_delete.is_none());
+        assert!(s.entries.iter().any(|e| e.path == b), "async trash");
+        assert!(tx.cold().is_some(), "trash request queued");
+        s.trash_result(&b, Ok(()));
+        assert_eq!(names(&s), ["0.jpg", "a.jpg", "c.jpg"]);
+        assert_eq!(&*s.entries[s.selected].name, "c.jpg");
+    }
+
+    #[test]
+    fn confirm_delete_failure_keeps_the_file_and_sets_an_error() {
+        let tmp = TempDir::new("confirm-fail");
+        tmp.file("a.jpg", 1_700_000_100);
+        tmp.file("b.jpg", 1_700_000_101);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.selected = 1;
+        let mut tx = Tx::default();
+        s.apply(Action::AskDelete, &mut tx);
+        let b = path_named(&s, "b.jpg");
+        s.apply(Action::ConfirmDelete, &mut tx);
+        s.trash_result(&b, Err(TrashError::Failed("locked".into())));
+        assert_eq!(names(&s), ["a.jpg", "b.jpg"]);
+        let error = s.error.as_deref().expect("error");
+        assert!(error.contains("locked"), "{error}");
+    }
+
+    #[test]
+    fn rescan_keeps_the_selection_by_path() {
+        let tmp = TempDir::new("rescan");
+        tmp.file("a.jpg", 1_700_000_100);
+        tmp.file("b.jpg", 1_700_000_101);
+        tmp.file("c.jpg", 1_700_000_102);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.selected = 1;
+        let b = path_named(&s, "b.jpg");
+        fs::remove_file(tmp.path().join("a.jpg")).expect("remove");
+        let mut tx = Tx::default();
+        s.apply(Action::Rescan, &mut tx);
+        assert_eq!(names(&s), ["b.jpg", "c.jpg"]);
+        assert_eq!(s.entries[s.selected].path, b);
+    }
+
+    #[test]
+    fn rescan_drops_slots_of_files_whose_mtime_changed() {
+        let tmp = TempDir::new("rescan-slots");
+        let a = tmp.file("a.jpg", 1_700_000_100);
+        let b = tmp.file("b.jpg", 1_700_000_101);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        let ka = (Arc::from(a.as_path()), Want::Thumb(Tier::Large));
+        let kb = (Arc::from(b.as_path()), Want::Thumb(Tier::Large));
+        s.slots.insert(ka.clone(), Slot::Failed("a".into()));
+        s.slots.insert(kb.clone(), Slot::Failed("b".into()));
+        set_mtime(&b, 1_700_000_200);
+        let mut tx = Tx::default();
+        s.apply(Action::Rescan, &mut tx);
+        assert!(s.slots.contains_key(&ka));
+        assert!(!s.slots.contains_key(&kb));
+    }
+
+    #[test]
+    fn rescan_clears_the_dialog_when_its_file_is_gone() {
+        let tmp = TempDir::new("rescan-dialog");
+        tmp.file("a.jpg", 1_700_000_100);
+        tmp.file("b.jpg", 1_700_000_101);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.selected = 0;
+        let mut tx = Tx::default();
+        s.apply(Action::AskDelete, &mut tx);
+        assert!(s.confirm_delete.is_some());
+        fs::remove_file(tmp.path().join("a.jpg")).expect("remove");
+        s.apply(Action::Rescan, &mut tx);
+        assert!(s.confirm_delete.is_none());
+        assert_eq!(names(&s), ["b.jpg"]);
+    }
+
+    #[test]
+    fn request_asks_visible_then_ahead_then_behind() {
+        let tmp = TempDir::new("jobs-grid");
+        for i in 0..20 {
+            tmp.file(&format!("{i}.jpg"), 1_700_000_100 + i);
+        }
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.scale = 1.0;
+        s.visible = 8..11;
+        let jobs = s.jobs();
+        let order: Vec<String> = jobs
+            .iter()
+            .map(|j| j.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let want = [
+            "8.jpg", "9.jpg", "10.jpg", "11.jpg", "12.jpg", "13.jpg", "5.jpg", "6.jpg", "7.jpg",
+        ];
+        assert_eq!(order, want, "one screen each way, nothing farther");
+        assert_eq!(jobs.len(), 9);
+        assert!(jobs.iter().all(|j| j.want == Want::Thumb(Tier::Large)));
+    }
+
+    #[test]
+    fn request_skips_jobs_whose_exact_slot_exists() {
+        let tmp = TempDir::new("jobs-skip");
+        for i in 0..3 {
+            tmp.file(&format!("{i}.jpg"), 1_700_000_100 + i);
+        }
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.visible = 0..2;
+        let key = (s.entries[0].path.clone(), Want::Thumb(Tier::Large));
+        s.slots.insert(key, Slot::Failed("done".into()));
+        let jobs = s.jobs();
+        assert_eq!(jobs.len(), 2);
+        assert!(!jobs.iter().any(|j| j.path == s.entries[0].path));
+    }
+
+    #[test]
+    fn request_viewer_asks_current_next_previous_and_the_original_when_zoomed() {
+        let tmp = TempDir::new("jobs-viewer");
+        for i in 0..5 {
+            tmp.file(&format!("{i}.jpg"), 1_700_000_100 + i);
+        }
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.screen = Screen::Viewer;
+        s.selected = 2;
+        s.win = [1000.0, 800.0];
+        s.scale = 2.0;
+        let jobs = s.jobs();
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[0].path, s.entries[2].path);
+        assert_eq!(jobs[1].path, s.entries[3].path);
+        assert_eq!(jobs[2].path, s.entries[1].path);
+        assert!(jobs.iter().all(|j| j.want == Want::Px(2000)));
+        s.view = View {
+            zoom: 2.0,
+            ..Default::default()
+        };
+        let jobs = s.jobs();
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs[3].path, s.entries[2].path);
+        assert_eq!(jobs[3].want, Want::Px(8192));
+    }
+
+    #[test]
+    fn request_after_a_zoom_step_asks_for_a_sharper_thumb() {
+        let tmp = TempDir::new("jobs-zoom");
+        for i in 0..3 {
+            tmp.file(&format!("{i}.jpg"), 1_700_000_100 + i);
+        }
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.scale = 1.0;
+        s.grid_w = 1_000.0;
+        s.visible = 0..1;
+        let before = s.jobs()[0].want;
+        assert_eq!(before, Want::Thumb(Tier::Large));
+        let mut tx = Tx::default();
+        s.apply(Action::ZoomIn, &mut tx);
+        s.apply(Action::ZoomIn, &mut tx);
+        assert!(approx(s.cell, 288.0), "{}", s.cell);
+        let after = s.jobs()[0].want;
+        assert_eq!(after, Want::Thumb(Tier::XLarge));
+    }
+
+    #[test]
+    fn sidebar_and_full_screen_toggle() {
+        let mut s = State::new(PathBuf::from("/tmp"));
+        let mut tx = Tx::default();
+        s.apply(Action::Sidebar, &mut tx);
+        assert!(!s.sidebar);
+        s.apply(Action::Sidebar, &mut tx);
+        assert!(s.sidebar);
+        s.apply(Action::FullScreen, &mut tx);
+        assert!(tx.cold().is_some());
+    }
+
+    #[test]
+    fn four_rotations_return_the_original_view() {
+        let tmp = TempDir::new("rotate");
+        tmp.file("a.jpg", 1_700_000_100);
+        let mut s = State::new(tmp.path().to_path_buf());
+        load(&mut s, tmp.path());
+        s.screen = Screen::Viewer;
+        s.view = View {
+            zoom: 1.5,
+            pan: [5.0, 6.0],
+            quarter_turns: 0,
+        };
+        let start = s.view;
+        let mut tx = Tx::default();
+        for _ in 0..4 {
+            s.apply(Action::RotateCw, &mut tx);
+        }
+        assert_eq!(s.view, start);
+        s.apply(Action::RotateCcw, &mut tx);
+        assert_eq!(s.view.quarter_turns, 3);
     }
 }

@@ -1135,10 +1135,14 @@ fn deliver(state: &mut State, delivery: Delivery) {
                 Want::Thumb(_) => Pixels::from_rgba_gpu_only(w, h, rgba),
                 Want::Px(_) => Pixels::from_rgba(w, h, rgba),
             };
-            state.slots.insert((path, want), Slot::Ready(pixels));
+            let key = (path.clone(), want);
+            state.slots.insert(key.clone(), Slot::Ready(pixels));
+            state.note_slot(&key);
         }
         Delivery::Failed(path, want, why) => {
-            state.slots.insert((path, want), Slot::Failed(why));
+            let key = (path.clone(), want);
+            state.slots.insert(key.clone(), Slot::Failed(why));
+            state.note_slot(&key);
         }
     }
     let sized: Vec<(SlotKey, u64)> = state
@@ -1544,7 +1548,7 @@ mod tests {
         }
         assert!(matches!(
             next_delivery(&rx),
-            Delivery::Ready(path, Want::Thumb(Tier::Large), _) if &*path == &*target.path
+            Delivery::Ready(path, Want::Thumb(Tier::Large), _) if *path == *target.path
         ));
         // Give stale work time to run on the broken scheduler.
         std::thread::sleep(Duration::from_millis(300));
