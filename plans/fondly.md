@@ -268,7 +268,7 @@ Tick a card only after the orchestrator has rerun its done-check and read its di
 - [x] S3 zoom math — 3d5a16c, 8 passed
 - [x] S4 loader — 26d471a, 18 passed
 - [x] S4b state — 55214c5, 32 passed
-- [ ] S5 grid
+- [x] S5 grid — e488d30, 26 passed
 - [x] S6 viewer — 58515b4, 37 passed
 - [ ] S7 wiring
 - [ ] S8 bench
