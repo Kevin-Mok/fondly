@@ -1,5 +1,5 @@
 //! App state and every change to it. Card S4b.
-use crate::loader::{Job, Loader};
+use crate::loader::{BUDGET_BYTES, Job, Loader, offscreen_bytes};
 use crate::types::{Action, Entry, Screen, Slot, SlotKey, Sort, Want};
 use crate::zoom::{DEFAULT_CELL, MIN_CELL, View, actual_size, step, want_for, zoom_at};
 use rune::{TrashError, Tx};
@@ -124,37 +124,51 @@ impl State {
             return out;
         }
         let mut seen = HashSet::new();
-        let mut push = |path: &Arc<Path>, mtime: i64, kind: crate::types::Kind, want: Want| {
-            let key = (path.clone(), want);
-            if self.slots.contains_key(&key) || !seen.insert(key) {
-                return;
-            }
-            out.push(Job {
-                path: path.clone(),
-                mtime,
-                kind,
-                want,
-            });
-        };
+        let mut push =
+            |path: &Arc<Path>, mtime: i64, kind: crate::types::Kind, want: Want| -> bool {
+                let key = (path.clone(), want);
+                if self.slots.contains_key(&key) || !seen.insert(key) {
+                    return false;
+                }
+                out.push(Job {
+                    path: path.clone(),
+                    mtime,
+                    kind,
+                    want,
+                });
+                true
+            };
         match self.screen {
             Screen::Grid => {
                 let want = self.grid_want();
                 let len = self.entries.len();
                 let start = self.visible.start.min(len);
                 let end = self.visible.end.min(len).max(start);
-                // Visible, then one screen ahead, then one screen behind: farther tiles would
-                // only be decoded and evicted again by the loader's off-screen budget.
+                // Visible, then one screen ahead, then one screen behind, but only while the
+                // off-screen tiles already held plus one more stay inside the same budget the
+                // loader evicts to: otherwise a queued tile is decoded and immediately dropped.
                 let rows = end - start;
+                let side = match want {
+                    Want::Thumb(tier) => tier as u32,
+                    Want::Px(px) => px,
+                };
+                let tile = u64::from(side) * u64::from(side) * 4;
+                let mut held = offscreen_bytes(&self.slots, &self.entries, start..end);
                 for e in &self.entries[start..end] {
                     push(&e.path, e.mtime, e.kind, want);
                 }
+                let mut look_ahead = |e: &Entry| {
+                    if held + tile <= BUDGET_BYTES && push(&e.path, e.mtime, e.kind, want) {
+                        held += tile;
+                    }
+                };
                 let ahead_end = (end + rows).min(len);
                 for e in &self.entries[end..ahead_end] {
-                    push(&e.path, e.mtime, e.kind, want);
+                    look_ahead(e);
                 }
                 let behind_start = start.saturating_sub(rows);
                 for e in &self.entries[behind_start..start] {
-                    push(&e.path, e.mtime, e.kind, want);
+                    look_ahead(e);
                 }
             }
             Screen::Viewer => {
@@ -569,6 +583,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loader::{Delivery, deliver};
     use crate::types::{Kind, Tier, Want};
     use rune::{Pixels, TrashError};
     use std::fs;
@@ -1365,5 +1380,70 @@ mod tests {
         assert_eq!(s.view, start);
         s.apply(Action::RotateCcw, &mut tx);
         assert_eq!(s.view.quarter_turns, 3);
+    }
+
+    #[test]
+    fn grid_loading_stops_ahead_while_off_screen_bytes_are_over_budget() {
+        let tmp = TempDir::new("budget-full");
+        for i in 0..20 {
+            tmp.file(&format!("{i:02}.jpg"), 1_700_000_100 + i);
+        }
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.visible = 8..11;
+        // Fourteen 1000x800 tiles are 44.8 MB, well over the 32 MB off-screen cap.
+        for i in [0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 18, 19] {
+            s.slots.insert(
+                (s.entries[i].path.clone(), Want::Thumb(Tier::Large)),
+                ready(1000, 800),
+            );
+        }
+        let jobs = s.jobs();
+        let names: Vec<String> = jobs
+            .iter()
+            .map(|j| j.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["08.jpg", "09.jpg", "10.jpg"],
+            "over-budget off-screen tiles were requested"
+        );
+    }
+
+    #[test]
+    fn second_request_does_not_re_ask_for_tiles_evicted_by_the_budget() {
+        let tmp = TempDir::new("budget-evict");
+        for i in 0..140 {
+            tmp.file(&format!("{i:03}.jpg"), 1_700_000_100 + i);
+        }
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.visible = 60..63;
+        // Every off-screen entry holds a 256 px tile: 137 * 256 KB is over 32 MB.
+        for i in (0..60).chain(63..140) {
+            s.slots.insert(
+                (s.entries[i].path.clone(), Want::Thumb(Tier::Large)),
+                ready(256, 256),
+            );
+        }
+        // Any delivery runs the same eviction pass as a ready one.
+        let path = s.entries[0].path.clone();
+        deliver(
+            &mut s,
+            Delivery::Failed(path, Want::Thumb(Tier::Large), Arc::from("gone")),
+        );
+        assert!(s.slots.len() < 138, "nothing was evicted");
+        let jobs = s.jobs();
+        let names: Vec<String> = jobs
+            .iter()
+            .map(|j| j.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["060.jpg", "061.jpg", "062.jpg"],
+            "evicted tiles were requested again"
+        );
     }
 }

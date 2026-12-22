@@ -37,7 +37,7 @@ const HEAD_BYTES: u64 = 128 * 1024;
 /// How long a queue worker waits for work before checking `stop` again.
 const POLL: Duration = Duration::from_millis(20);
 /// Off-screen grid slots kept in memory, in bytes.
-const BUDGET_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const BUDGET_BYTES: u64 = 32 * 1024 * 1024;
 const IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp"];
 const VIDEO_EXT: &[&str] = &["mp4", "mov", "mkv", "webm", "m4v"];
 
@@ -98,6 +98,22 @@ fn slot_bytes(slot: &Slot) -> u64 {
         }
         Slot::Failed(_) => 0,
     }
+}
+
+/// Bytes held by ready slots whose entry is outside `visible`, for the grid's look-ahead cap.
+pub(crate) fn offscreen_bytes(
+    slots: &HashMap<SlotKey, Slot>,
+    entries: &[Entry],
+    visible: Range<usize>,
+) -> u64 {
+    let end = visible.end.min(entries.len());
+    let start = visible.start.min(end);
+    let keep: HashSet<&Path> = entries[start..end].iter().map(|e| &*e.path).collect();
+    slots
+        .iter()
+        .filter(|((path, _), _)| !keep.contains(&**path))
+        .map(|(_, slot)| slot_bytes(slot))
+        .sum()
 }
 
 /// Off-screen grid slots to drop so at most `budget` bytes stay. Farthest from `visible` first.
@@ -227,7 +243,7 @@ impl Ops {
 }
 
 /// What a worker delivered, for the UI thread to store.
-enum Delivery {
+pub(crate) enum Delivery {
     Ready(Arc<Path>, Want, Rgba),
     Failed(Arc<Path>, Want, Arc<str>),
 }
@@ -312,29 +328,42 @@ fn log_write_failure(error: &io::Error) {
     ONCE.call_once(|| eprintln!("fondly: thumbnail cache write failed: {error}"));
 }
 
-/// Writes one tier, logging the first failure only.
-fn write_tier(ops: &Ops, path: &Path, mtime: i64, tier: Tier, image: &Rgba) {
-    if let Err(error) = (ops.cache_write)(path, mtime, tier, image) {
+/// Writes one tier, logging the first failure only and returning why it failed.
+fn write_tier(ops: &Ops, path: &Path, mtime: i64, tier: Tier, image: &Rgba) -> Result<(), String> {
+    (ops.cache_write)(path, mtime, tier, image).map_err(|error| {
         log_write_failure(&error);
-    }
+        format!(
+            "{}: cannot write the {} px thumbnail cache file: {error}",
+            path.display(),
+            tier as u32
+        )
+    })
 }
 
-/// Writes the 512 px Fondly thumbnail and the 256 px one pcmanfm reads.
-fn write_cache_both(ops: &Ops, path: &Path, mtime: i64, image: &Rgba) {
+/// Writes the 512 px Fondly thumbnail and the 256 px one pcmanfm reads, plus the
+/// 1024 px file when a XxLarge preview was requested.
+fn write_cache(ops: &Ops, path: &Path, mtime: i64, image: &Rgba, tier: Tier) -> Result<(), String> {
+    if tier == Tier::XxLarge {
+        write_tier(ops, path, mtime, Tier::XxLarge, image)?;
+    }
     write_tier(
         ops,
         path,
         mtime,
         Tier::XLarge,
         &downscale(Tier::XLarge as u32, image.clone()),
-    );
+    )?;
     write_tier(
         ops,
         path,
         mtime,
         Tier::Large,
         &downscale(Tier::Large as u32, image.clone()),
-    );
+    )
+}
+
+fn write_cache_both(ops: &Ops, path: &Path, mtime: i64, image: &Rgba) -> Result<(), String> {
+    write_cache(ops, path, mtime, image, Tier::XLarge)
 }
 
 /// Cached failures, by path and mtime. Kept until exit so a broken file is tried once.
@@ -387,14 +416,23 @@ fn plan_file(ops: &Ops, path: &Path, failures: Option<&Failures>) -> Planned {
     if let Some(why) = remembered(failures, path, mtime) {
         return Planned::Done(Outcome::NoPreview(why.to_string()));
     }
+    let xlarge = thumbs::cache_file(&ops.cache, path, Tier::XLarge);
     let large = thumbs::cache_file(&ops.cache, path, Tier::Large);
-    if (ops.cache_read)(path, mtime, Tier::XLarge).is_some() && large.exists() {
+    if cache_current(&xlarge, mtime) && cache_current(&large, mtime) {
         return Planned::Done(Outcome::Cached);
     }
     Planned::Work {
         mtime,
         kind: media_kind(path).unwrap_or(Kind::Image),
     }
+}
+
+/// A cache file is current when it was written at or after the source's mtime.
+fn cache_current(file: &Path, mtime: i64) -> bool {
+    fs::metadata(file)
+        .ok()
+        .map(|meta| mtime_of(&meta) >= mtime)
+        .unwrap_or(false)
 }
 
 /// Photo decoder threads: `min(cores - 2, 6)`, at least one.
@@ -412,8 +450,10 @@ fn finish_work(ops: &Ops, path: &Path, mtime: i64, image: Result<Rgba, String>) 
         Ok(image) => image,
         Err(why) => return Outcome::NoPreview(why),
     };
-    write_cache_both(ops, path, mtime, &image);
-    Outcome::Made
+    match write_cache_both(ops, path, mtime, &image) {
+        Ok(()) => Outcome::Made,
+        Err(why) => Outcome::NoPreview(why),
+    }
 }
 
 /// Three video workers and a photo reader feeding a few decoders, with bounded queues
@@ -589,7 +629,10 @@ pub fn cache_tree(
 #[derive(Default)]
 struct Inner {
     q: Queues,
-    reads: VecDeque<ReadTask>,
+    /// Thumbnail head reads, all drained before a thumbnail's whole-file read.
+    heads: VecDeque<ReadTask>,
+    /// Whole-file reads: viewer originals first by order, otherwise after every head.
+    wholes: VecDeque<ReadTask>,
     decodes: VecDeque<DecodeTask>,
     /// Jobs popped and not yet finished.
     running: usize,
@@ -597,6 +640,10 @@ struct Inner {
     in_flight: HashSet<(Arc<Path>, Want)>,
     /// Every job the latest `replace` asked for, by (path, want).
     wanted: HashSet<(Arc<Path>, Want)>,
+    /// The latest `replace` order, by (path, want), for prioritising reads.
+    orders: HashMap<(Arc<Path>, Want), usize>,
+    /// Photo jobs popped for intake but not yet queued or delivered.
+    intaking: usize,
     fill: Option<FillReq>,
     epoch: u64,
 }
@@ -605,9 +652,43 @@ impl Inner {
     /// `fill` caches one file only when `replace` left nothing pending or running.
     fn fill_can_run(&self) -> bool {
         self.q.pending() == 0
-            && self.reads.is_empty()
+            && self.heads.is_empty()
+            && self.wholes.is_empty()
             && self.decodes.is_empty()
             && self.running == 0
+    }
+
+    /// The next read to run: previews before whole photos, and a viewer original at the
+    /// front of the queue before the grid heads behind it. `None` means wait.
+    fn pop_read(&mut self) -> Option<ReadTask> {
+        let heads_empty = self.heads.is_empty();
+        let take_whole = match self.wholes.front() {
+            None => false,
+            Some(whole) => {
+                let viewer =
+                    matches!(whole, ReadTask::Whole(job) if matches!(job.want, Want::Px(_)));
+                if viewer {
+                    let whole_order = self.order_of(whole);
+                    heads_empty
+                        || self
+                            .heads
+                            .front()
+                            .is_some_and(|head| self.order_of(head) > whole_order)
+                } else {
+                    // Every queued preview, including ones still being taken from the
+                    // photo queue, must read its head first.
+                    heads_empty && self.q.photos.is_empty() && self.intaking == 0
+                }
+            }
+        };
+        if take_whole {
+            return self.wholes.pop_front();
+        }
+        self.heads.pop_front()
+    }
+
+    fn order_of(&self, task: &ReadTask) -> usize {
+        self.orders.get(&task.key()).copied().unwrap_or(usize::MAX)
     }
 
     /// Swaps the whole queue. Jobs already running finish; queued reads and decodes absent
@@ -629,20 +710,30 @@ impl Inner {
         }
         self.q.replace(fresh);
         self.wanted = order.keys().cloned().collect();
+        self.orders = order.clone();
 
         let mut dropped: HashSet<(Arc<Path>, Want)> = HashSet::new();
-        let reads = std::mem::take(&mut self.reads);
-        let mut kept_reads: Vec<ReadTask> = Vec::new();
+        let mut kept_heads: Vec<ReadTask> = Vec::new();
+        let mut kept_wholes: Vec<ReadTask> = Vec::new();
+        let reads: Vec<ReadTask> = std::mem::take(&mut self.heads)
+            .into_iter()
+            .chain(std::mem::take(&mut self.wholes))
+            .collect();
         for task in reads {
             let key = task.key();
-            if order.contains_key(&key) {
-                kept_reads.push(task);
-            } else {
+            if !order.contains_key(&key) {
                 dropped.insert(key);
+                continue;
+            }
+            match task {
+                ReadTask::Head(_) => kept_heads.push(task),
+                ReadTask::Whole(_) => kept_wholes.push(task),
             }
         }
-        kept_reads.sort_by_key(|task| order.get(&task.key()).copied().unwrap_or(usize::MAX));
-        self.reads = kept_reads.into();
+        kept_heads.sort_by_key(|task| order.get(&task.key()).copied().unwrap_or(usize::MAX));
+        kept_wholes.sort_by_key(|task| order.get(&task.key()).copied().unwrap_or(usize::MAX));
+        self.heads = kept_heads.into();
+        self.wholes = kept_wholes.into();
 
         let decodes = std::mem::take(&mut self.decodes);
         let mut kept_decodes: Vec<DecodeTask> = Vec::new();
@@ -732,7 +823,18 @@ impl Shared {
             self.cv.notify_all();
             return;
         }
-        inner.reads.push_back(task);
+        match task {
+            ReadTask::Head(_) => inner.heads.push_back(task),
+            ReadTask::Whole(_) => inner.wholes.push_back(task),
+        }
+        drop(inner);
+        self.cv.notify_all();
+    }
+
+    /// One photo left intake, so the reader may consider whole reads again.
+    fn intake_done(&self) {
+        let mut inner = self.lock();
+        inner.intaking = inner.intaking.saturating_sub(1);
         drop(inner);
         self.cv.notify_all();
     }
@@ -838,7 +940,7 @@ fn run_whole(shared: &Arc<Shared>, job: Job, bytes: Result<Vec<u8>, String>) {
     if let Want::Thumb(tier) = job.want {
         let shown = downscale(tier as u32, image.clone());
         shared.deliver(Delivery::Ready(job.path.clone(), job.want, shown));
-        write_cache_both(&shared.ops, &job.path, job.mtime, &image);
+        let _ = write_cache(&shared.ops, &job.path, job.mtime, &image, tier);
         shared.finish(job.path.clone(), job.want);
     } else {
         shared.finish(job.path.clone(), job.want);
@@ -849,12 +951,14 @@ fn run_whole(shared: &Arc<Shared>, job: Job, bytes: Result<Vec<u8>, String>) {
 fn run_intake(shared: &Arc<Shared>, job: Job) {
     if let Some(why) = shared.failure(&job) {
         shared.failed(job, why);
+        shared.intake_done();
         return;
     }
     if let Want::Thumb(tier) = job.want
         && let Some(image) = (shared.ops.cache_read)(&job.path, job.mtime, tier)
     {
         shared.done(Delivery::Ready(job.path.clone(), job.want, image));
+        shared.intake_done();
         return;
     }
     let task = match job.want {
@@ -862,6 +966,7 @@ fn run_intake(shared: &Arc<Shared>, job: Job) {
         Want::Px(_) => ReadTask::Whole(job),
     };
     shared.push_read(task);
+    shared.intake_done();
 }
 
 fn run_video(shared: &Arc<Shared>, job: Job) {
@@ -887,7 +992,7 @@ fn run_video(shared: &Arc<Shared>, job: Job) {
     if let Want::Thumb(tier) = job.want {
         let shown = downscale(tier as u32, image.clone());
         shared.deliver(Delivery::Ready(job.path.clone(), job.want, shown));
-        write_cache_both(&shared.ops, &job.path, job.mtime, &image);
+        let _ = write_cache(&shared.ops, &job.path, job.mtime, &image, tier);
         shared.finish(job.path.clone(), job.want);
     } else {
         shared.finish(job.path.clone(), job.want);
@@ -908,7 +1013,7 @@ fn reader_loop(shared: Arc<Shared>) {
                     inner = shared.cv.wait(inner).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                if let Some(task) = inner.reads.pop_front() {
+                if let Some(task) = inner.pop_read() {
                     break task;
                 }
                 inner = shared.cv.wait(inner).unwrap_or_else(|e| e.into_inner());
@@ -945,13 +1050,23 @@ fn decoder_loop(shared: Arc<Shared>) {
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
-                if let Some(task) = inner.decodes.pop_front() {
-                    break Unit::Decode(task);
+                // Previews decode first, then a new photo's head is read, and only then a
+                // whole file: every waiting preview gets its head read before big decodes.
+                if let Some(index) = inner
+                    .decodes
+                    .iter()
+                    .position(|task| matches!(task, DecodeTask::Quick { .. }))
+                {
+                    break Unit::Decode(inner.decodes.remove(index).unwrap());
                 }
                 if let Some(job) = inner.q.photos.pop_front() {
                     inner.running += 1;
                     inner.in_flight.insert((job.path.clone(), job.want));
+                    inner.intaking += 1;
                     break Unit::Intake(job);
+                }
+                if let Some(task) = inner.decodes.pop_front() {
+                    break Unit::Decode(task);
                 }
                 inner = shared.cv.wait(inner).unwrap_or_else(|e| e.into_inner());
             }
@@ -1127,7 +1242,7 @@ fn viewer_paths(state: &State) -> Vec<Arc<Path>> {
 }
 
 /// Stores one delivery in `State::slots` and keeps the off-screen grid within budget.
-fn deliver(state: &mut State, delivery: Delivery) {
+pub(crate) fn deliver(state: &mut State, delivery: Delivery) {
     match delivery {
         Delivery::Ready(path, want, (w, h, rgba)) => {
             let pixels = match want {
@@ -1141,6 +1256,10 @@ fn deliver(state: &mut State, delivery: Delivery) {
         }
         Delivery::Failed(path, want, why) => {
             let key = (path.clone(), want);
+            // A late failure for a stale job must not hide a good image already shown.
+            if matches!(state.slots.get(&key), Some(Slot::Ready(_))) {
+                return;
+            }
             state.slots.insert(key.clone(), Slot::Failed(why));
             state.note_slot(&key);
         }
@@ -1362,13 +1481,13 @@ mod tests {
         assert!(!inner.fill_can_run(), "visible tiles go first");
         inner.q.replace(Vec::new());
         assert!(inner.fill_can_run());
-        inner.reads.push_back(ReadTask::Whole(job(
+        inner.wholes.push_back(ReadTask::Whole(job(
             "/t/a.jpg",
             Kind::Image,
             Want::Thumb(Tier::Large),
         )));
         assert!(!inner.fill_can_run(), "a read in flight holds fill back");
-        inner.reads.clear();
+        inner.wholes.clear();
         inner.running = 1;
         assert!(!inner.fill_can_run(), "a running job holds fill back");
         inner.running = 0;
@@ -1950,6 +2069,230 @@ mod tests {
             let (lock, cv) = &*gate;
             *lock.lock().unwrap() = true;
             cv.notify_all();
+        }
+    }
+
+    #[test]
+    fn previews_read_every_head_before_any_whole_file() {
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let head_events = events.clone();
+        let whole_events = events.clone();
+        let ops = Ops {
+            read_head: Arc::new(move |_| {
+                head_events.lock().unwrap().push("head");
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(vec![0; 16])
+            }),
+            read_all: Arc::new(move |_| {
+                whole_events.lock().unwrap().push("whole");
+                Ok(vec![0; 16])
+            }),
+            quick: Arc::new(|_, _| None),
+            decode: Arc::new(|_, _, _| Ok(rgba(16, 16))),
+            ..blank_ops()
+        };
+        let (sink, rx) = channel_sink();
+        let engine = Engine::new(ops, sink);
+        let jobs: Vec<Job> = (0..8)
+            .map(|i| {
+                job(
+                    &format!("/t/p{i}.jpg"),
+                    Kind::Image,
+                    Want::Thumb(Tier::Large),
+                )
+            })
+            .collect();
+        engine.replace(jobs);
+        for _ in 0..8 {
+            assert!(
+                matches!(next_delivery(&rx), Delivery::Ready(..)),
+                "thumbnail never arrived"
+            );
+        }
+        let events = events.lock().unwrap().clone();
+        let first_whole = events
+            .iter()
+            .position(|e| *e == "whole")
+            .expect("no read_all");
+        let last_head = events
+            .iter()
+            .rposition(|e| *e == "head")
+            .expect("no read_head");
+        assert!(
+            first_whole > last_head,
+            "a whole file was read before every preview: {events:?}"
+        );
+    }
+
+    #[test]
+    fn viewer_original_at_the_queue_front_reads_before_grid_heads() {
+        let mut inner = Inner::default();
+        let view = job("/t/view.jpg", Kind::Image, Want::Px(800));
+        let thumb = job("/t/grid.jpg", Kind::Image, Want::Thumb(Tier::Large));
+        inner.q.replace(vec![view.clone(), thumb.clone()]);
+        inner.q.photos.clear();
+        inner.orders.insert((view.path.clone(), view.want), 0);
+        inner.orders.insert((thumb.path.clone(), thumb.want), 1);
+        inner.heads.push_back(ReadTask::Head(thumb));
+        inner.wholes.push_back(ReadTask::Whole(view.clone()));
+        assert!(
+            matches!(inner.pop_read(), Some(ReadTask::Whole(j)) if j == view),
+            "the viewer's original waited behind grid heads"
+        );
+    }
+
+    #[test]
+    fn xxlarge_thumb_writes_every_size_and_decodes_once() {
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let count = decodes.clone();
+        let stored: Arc<Mutex<HashMap<Tier, Rgba>>> = Arc::new(Mutex::new(HashMap::new()));
+        let write = stored.clone();
+        let read = stored.clone();
+        let ops = Ops {
+            read_head: Arc::new(|_| Ok(vec![0; 16])),
+            read_all: Arc::new(|_| Ok(vec![0; 16])),
+            quick: Arc::new(|_, _| None),
+            decode: Arc::new(move |_, _, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(rgba(64, 64))
+            }),
+            cache_read: Arc::new(move |_, _, tier| read.lock().unwrap().get(&tier).cloned()),
+            cache_write: Arc::new(move |_, _, tier, image| {
+                write.lock().unwrap().insert(tier, image.clone());
+                Ok(())
+            }),
+            ..blank_ops()
+        };
+        let (sink, rx) = channel_sink();
+        let engine = Engine::new(ops, sink);
+        let photo = job("/t/xx.jpg", Kind::Image, Want::Thumb(Tier::XxLarge));
+        engine.replace(vec![photo.clone()]);
+        assert!(
+            matches!(
+                next_delivery(&rx),
+                Delivery::Ready(_, Want::Thumb(Tier::XxLarge), _)
+            ),
+            "the first XxLarge preview never arrived"
+        );
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            let got = stored.lock().unwrap();
+            let all = [Tier::XLarge, Tier::Large, Tier::XxLarge]
+                .iter()
+                .all(|tier| got.contains_key(tier));
+            drop(got);
+            if all {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "not every cache size was written"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let tiers: Vec<Tier> = stored.lock().unwrap().keys().copied().collect();
+        for tier in [Tier::XLarge, Tier::Large, Tier::XxLarge] {
+            assert!(tiers.contains(&tier), "{tier:?} missing from {tiers:?}");
+        }
+        engine.replace(vec![photo]);
+        assert!(
+            matches!(
+                next_delivery(&rx),
+                Delivery::Ready(_, Want::Thumb(Tier::XxLarge), _)
+            ),
+            "the cached XxLarge preview never arrived"
+        );
+        assert_eq!(
+            decodes.load(Ordering::SeqCst),
+            1,
+            "the second job decoded again"
+        );
+    }
+
+    #[test]
+    fn failed_delivery_does_not_replace_a_ready_slot() {
+        let mut state = State::new(PathBuf::from("/t/failed-ready"));
+        let path: Arc<Path> = Arc::from(Path::new("/t/a.jpg"));
+        let want = Want::Px(16);
+        deliver(&mut state, Delivery::Ready(path.clone(), want, rgba(8, 8)));
+        let key = (path.clone(), want);
+        assert!(
+            matches!(state.slots.get(&key), Some(Slot::Ready(_))),
+            "setup failed"
+        );
+        deliver(
+            &mut state,
+            Delivery::Failed(path, want, Arc::from("broken")),
+        );
+        assert!(
+            matches!(state.slots.get(&key), Some(Slot::Ready(_))),
+            "a late failure hid a ready image"
+        );
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(secs)))
+            .unwrap();
+    }
+
+    #[test]
+    fn plan_file_only_says_cached_when_both_sizes_are_current() {
+        let dir = Scratch::new("plan-mtime");
+        let photo = dir.path().join("a.jpg");
+        fs::write(&photo, b"photo").unwrap();
+        set_mtime(&photo, 1_000);
+        let root = Scratch::new("plan-cache");
+        let ops = Ops {
+            cache: root.path().to_path_buf(),
+            cache_read: Arc::new(|_, _, _| None),
+            ..blank_ops()
+        };
+        for tier in [Tier::Large, Tier::XLarge] {
+            let file = thumbs::cache_file(&ops.cache, &photo, tier);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, b"png").unwrap();
+            set_mtime(&file, 2_000);
+        }
+        assert!(
+            matches!(
+                plan_file(&ops, &photo, None),
+                Planned::Done(Outcome::Cached)
+            ),
+            "current x-large and large files were not reported as cached"
+        );
+        set_mtime(&thumbs::cache_file(&ops.cache, &photo, Tier::Large), 500);
+        assert!(
+            matches!(plan_file(&ops, &photo, None), Planned::Work { .. }),
+            "a stale large file was accepted as cached"
+        );
+    }
+
+    #[test]
+    fn cache_tree_reports_a_write_failure_as_no_preview() {
+        let dir = Scratch::new("write-fail");
+        fs::write(dir.path().join("a.jpg"), b"photo").unwrap();
+        let ops = Ops {
+            read_head: Arc::new(|_| Ok(vec![1; 8])),
+            read_all: Arc::new(|_| Ok(vec![1; 8])),
+            quick: Arc::new(|_, _| None),
+            decode: Arc::new(|_, _, _| Ok(rgba(16, 16))),
+            cache_write: Arc::new(|_, _, _, _| Err(io::Error::other("disk full"))),
+            ..blank_ops()
+        };
+        let seen = Mutex::new(Vec::new());
+        cache_tree_run(&ops, dir.path(), 1, None, &|path, outcome| {
+            seen.lock().unwrap().push((path.to_path_buf(), outcome));
+            true
+        });
+        let seen = seen.into_inner().unwrap();
+        let (_, outcome) = &seen[0];
+        match outcome {
+            Outcome::NoPreview(why) => {
+                assert!(why.contains("cache"), "unclear reason: {why}");
+                assert!(why.contains("disk full"), "unclear reason: {why}");
+            }
+            other => panic!("expected NoPreview, got {other:?}"),
         }
     }
 }
