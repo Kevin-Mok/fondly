@@ -31,10 +31,13 @@
 # next_preloaded and next_not_preloaded all work. The app's preview and sharp
 # values are not used for MIXED.
 #
-# Each run's window is matched by _NET_WM_PID and _NET_WM_STATE is sampled
-# about every 0.5 s. A hidden window, or none at all, makes the run invalid and
-# exits 2. FONDLY_SKIP_WINDOW_CHECK=1 exists only for a fake app and prints a
-# warning whenever it is set.
+# Each run's window is matched by _NET_WM_PID. _NET_WM_STATE is sampled every
+# 0.1 s until the window appears, then about every 0.5 s, and the app is not
+# stopped before the first sample arrives (at most 5 s), so a run that prints
+# its first frame early is still checked. A hidden window, or none at all,
+# makes the run invalid and exits 2. FONDLY_SKIP_WINDOW_CHECK=1 exists only for
+# a fake app, skips the sampler and that wait, and prints a warning whenever it
+# is set.
 
 set -u -o pipefail
 
@@ -56,8 +59,10 @@ thumbnail cache. That writes only the thumbnail cache under $XDG_CACHE_HOME
 
 The run opens windows. Keep them visible: i3 hides a covered window and Rune
 then draws nothing, which invalidates every timing. While each run is active
-its window is matched by _NET_WM_PID and _NET_WM_STATE is sampled about every
-0.5 s; a hidden window, or no window at all, makes the run invalid (exit 2).
+its window is matched by _NET_WM_PID. _NET_WM_STATE is sampled every 0.1 s
+until the window appears, then about every 0.5 s, and the app is not stopped
+until that first sample arrives (at most 5 s). A hidden window, or no window at
+all, makes the run invalid (exit 2).
 
 Environment:
   FONDLY_BIN           App binary. Default: target/release/fondly, else
@@ -67,9 +72,9 @@ Environment:
                        Default: 16.7.
   FONDLY_BASELINE_PSS  Empty-window PSS in MB. Skips the baseline launch.
   FONDLY_SKIP_WINDOW_CHECK=1
-                       Skip the window-visibility check. Only for a fake
-                       app: it invalidates real timings, and a warning is
-                       printed whenever it is set.
+                       Skip the window-visibility check and the wait for its
+                       first sample. Only for a fake app: it invalidates real
+                       timings, and a warning is printed whenever it is set.
 
 Exit status: 0 all rows PASS, 1 any row FAIL, 2 setup error.
 EOF
@@ -214,10 +219,11 @@ window_state() {
     fi
 }
 
-# Sample about every 0.5 s until the app exits. Lines are missing, visible or
-# hidden, so the caller can tell "never found" from "found and hidden".
+# Sample every 0.1 s until the app's window appears, then about every 0.5 s
+# until the app exits. Lines are missing, visible or hidden, so the caller can
+# tell "never found" from "found and hidden".
 window_sampler() {
-    local pid=$1 out=$2 w='' state
+    local pid=$1 out=$2 w='' state interval
     : >"$out"
     while kill -0 "$pid" 2>/dev/null; do
         if [[ -z $w ]]; then
@@ -225,13 +231,16 @@ window_sampler() {
         fi
         if [[ -z $w ]]; then
             printf 'missing\n' >>"$out"
+            interval=0.1
         elif state=$(window_state "$w"); then
             printf '%s\n' "$state" >>"$out"
+            interval=0.5
         else
             w=
             printf 'missing\n' >>"$out"
+            interval=0.1
         fi
-        sleep 0.5
+        sleep "$interval"
     done
 }
 
@@ -269,9 +278,31 @@ app_kill() {
     APP_PID=
 }
 
+# The sampler starts before the app draws its window, and a run can print its
+# first frame before that. Wait for the first visible or hidden sample so the
+# app is not stopped before its window was seen. This only delays the kill; the
+# reported values all come from the app itself. A run with no window is not
+# fixed here: window_check still exits 2 for it.
+window_wait() {
+    local i
+    [[ -n ${FONDLY_SKIP_WINDOW_CHECK:-} ]] && return 0
+    [[ -n ${WIN_SAMPLES:-} ]] || return 0
+    for ((i = 0; i < 100; i++)); do
+        if grep -qx -e visible -e hidden "$WIN_SAMPLES" 2>/dev/null; then
+            return 0
+        fi
+        # Stop waiting for an app that has exited; window_check reports it.
+        if [[ -z ${APP_PID:-} ]] || ! kill -0 "$APP_PID" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.05
+    done
+}
+
 # Kill the app, then invalidate the run if its window was ever hidden.
 run_stop() {
     local label=$1
+    window_wait
     app_kill
     window_check "$label"
 }
