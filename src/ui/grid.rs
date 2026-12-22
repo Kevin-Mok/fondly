@@ -1,7 +1,860 @@
 //! Thumbnail grid with its top bar. Card S5.
+//!
+//! The window is a top bar over a body. The body is the sidebar, when it is shown, beside a
+//! scrolling virtual grid. The grid mounts only the tiles near the viewport, keeps `State::visible`
+//! at the entries it shows, and zooms with `Ctrl` + wheel, the slider or the top-bar buttons.
 use crate::state::State;
-use rune::{Cx, El};
+use crate::types::{Action, Entry, Kind, Slot, SlotKey, Sort, Want};
+use crate::ui::{sidebar, theme};
+use crate::zoom::{MIN_CELL, want_for};
+use rune::tok::type_;
+use rune::{Cx, Drag, El, ScrollSpec, Shape, SurfaceFit, Tx, VisibleRows, col, el, row, text};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
-pub fn view(_s: &State, _cx: &mut Cx<State>) -> El {
-    todo!()
+/// Room under a tile for its filename, in points.
+const NAME_H: f32 = 20.0;
+/// Play badge diameter over a video tile, in points.
+const BADGE: f32 = 40.0;
+/// The zoom slider's track width, in points.
+const SLIDER_W: f32 = 120.0;
+/// The zoom slider's thumb diameter, in points.
+const THUMB: f32 = 10.0;
+
+/// The longest side a slot was made for, so tiers and full-size reads compare directly.
+fn slot_px(want: Want) -> u32 {
+    match want {
+        Want::Thumb(tier) => tier as u32,
+        Want::Px(px) => px,
+    }
+}
+
+/// The slot a tile draws: the exact want when it is there, else the largest ready one, else the
+/// largest failed one, so a failure keeps its tile visible instead of showing a blank block.
+fn best_slot<'a>(slots: &'a HashMap<SlotKey, Slot>, path: &Path, want: Want) -> Option<&'a Slot> {
+    let mut ready: Option<(u32, &'a Slot)> = None;
+    let mut failed: Option<(u32, &'a Slot)> = None;
+    for ((candidate, slot_want), slot) in slots {
+        if candidate.as_ref() != path {
+            continue;
+        }
+        if *slot_want == want {
+            return Some(slot);
+        }
+        let px = slot_px(*slot_want);
+        let best = match slot {
+            Slot::Ready(_) => &mut ready,
+            Slot::Failed(_) => &mut failed,
+        };
+        if best.is_none_or(|(seen, _)| px > seen) {
+            *best = Some((px, slot));
+        }
+    }
+    ready.or(failed).map(|(_, slot)| slot)
+}
+
+/// Why a tile has no picture to show, if it has none.
+fn tile_error<'a>(slots: &'a HashMap<SlotKey, Slot>, entry: &Entry, want: Want) -> Option<&'a str> {
+    if entry.size == 0 {
+        return Some("Empty file");
+    }
+    match best_slot(slots, &entry.path, want) {
+        Some(Slot::Failed(reason)) => Some(reason),
+        _ => None,
+    }
+}
+
+/// Filenames are hidden below this cell size, as pcmanfm does when tiles get small.
+fn name_visible(cell: f32) -> bool {
+    cell >= theme::NAME_MIN_CELL
+}
+
+/// "3 items", "1 item", "0 items".
+fn count_label(count: usize) -> String {
+    if count == 1 {
+        "1 item".to_string()
+    } else {
+        format!("{count} items")
+    }
+}
+
+/// The caption on the sort buttons.
+fn sort_label(sort: Sort) -> &'static str {
+    match sort {
+        Sort::DateDesc => "Date",
+        Sort::NameAsc => "Name",
+    }
+}
+
+/// How many tiles fit across `grid_w` with `cell` wide tiles and a `theme::GAP` between them.
+fn cols_for(grid_w: f32, cell: f32) -> usize {
+    let cell = cell.max(1.0);
+    if grid_w <= cell {
+        return 1;
+    }
+    let cols = ((grid_w + theme::GAP) / (cell + theme::GAP)).floor();
+    (cols as usize).max(1)
+}
+
+/// The tile height with room for a name, when names are shown.
+fn tile_h(cell: f32) -> f32 {
+    cell + if name_visible(cell) { NAME_H } else { 0.0 }
+}
+
+/// Reveals the selected tile, so a zoom step never hides what the user is looking at.
+fn reveal(s: &State, tx: &mut Tx) {
+    if let Some(entry) = s.entries.get(s.selected) {
+        tx.scroll_into_view(entry.path.to_string_lossy().into_owned());
+    }
+}
+
+/// Applies a zoom step from a control, then keeps the selection on screen.
+fn zoom(s: &mut State, action: Action, tx: &mut Tx) {
+    s.apply(action, tx);
+    reveal(s, tx);
+}
+
+/// The root layout stores the window size and scale for the loader and the viewer.
+fn on_root_layout(s: &mut State, rect: [f32; 4], tx: &mut Tx) {
+    let [_, _, w, h] = rect;
+    let scale = tx.scale();
+    let mut changed = false;
+    if w > 0.0 && h > 0.0 && (s.win[0] != w || s.win[1] != h) {
+        s.win = [w, h];
+        changed = true;
+    }
+    if scale > 0.0 && (s.scale - scale).abs() > f32::EPSILON {
+        s.scale = scale;
+        changed = true;
+    }
+    if changed {
+        s.request();
+    }
+}
+
+/// The grid layout stores its width and column count, which row keys and `Action::Row` read.
+fn on_grid_layout(s: &mut State, rect: [f32; 4], _tx: &mut Tx) {
+    let [_, _, w, _] = rect;
+    let cols = cols_for(w, s.cell);
+    let mut changed = false;
+    // A sub-point wobble must not start a rebuild loop with the scrollbar appearing.
+    if w > 0.0 && (s.grid_w - w).abs() > 0.5 {
+        s.grid_w = w;
+        changed = true;
+    }
+    if cols != s.cols {
+        s.cols = cols;
+        changed = true;
+    }
+    if changed {
+        s.request();
+    }
+}
+
+/// Stores the entries on screen, asking the loader only when they changed. In a virtual grid
+/// Rune's "rows" are items, so the range is already in entry indices.
+fn on_visible_rows(s: &mut State, rows: VisibleRows) -> bool {
+    let end = rows.overlapping.end.min(s.entries.len());
+    let next = rows.overlapping.start.min(end)..end;
+    if next == s.visible {
+        return false;
+    }
+    s.visible = next;
+    s.request();
+    false
+}
+
+/// `Ctrl` + wheel zooms; a plain wheel is left to the scroll viewport.
+fn on_grid_wheel(s: &mut State, event: rune::WheelEvent, tx: &mut Tx) -> bool {
+    if !event.mods.ctrl {
+        return false;
+    }
+    // Positive `dy` moves content down, which is wheel up.
+    let action = if event.dy > 0.0 {
+        Action::ZoomIn
+    } else if event.dy < 0.0 {
+        Action::ZoomOut
+    } else {
+        return false;
+    };
+    zoom(s, action, tx);
+    true
+}
+
+/// The failure text on a tile: the filename over the reason, on `surface`, never an icon.
+fn failed_tile(name: &str, reason: &str) -> El {
+    col()
+        .w_full()
+        .h_full()
+        .px(6.0)
+        .gap(2.0)
+        .center()
+        .child(
+            text(name.to_string())
+                .font(type_::LABEL)
+                .color(theme::text())
+                .truncate_middle(),
+        )
+        .child(
+            text(reason.to_string())
+                .font(type_::LABEL)
+                .color(theme::muted())
+                .truncate_middle(),
+        )
+}
+
+/// The play badge centred over a video tile.
+fn play_badge(cell: f32) -> El {
+    let triangle = Shape::new().fill([[0.0, 0.0], [0.0, 14.0], [10.0, 7.0]], theme::text());
+    row()
+        .absolute((cell - BADGE).max(0.0) * 0.5, (cell - BADGE).max(0.0) * 0.5)
+        .size(BADGE, BADGE)
+        .radius(BADGE * 0.5)
+        .fill(theme::surface().alpha(0.82))
+        .border(1.0, theme::border())
+        .center()
+        .child(el().size(10.0, 14.0).shape(triangle))
+}
+
+/// One tile: the best slot it has, a play badge for videos, its name when tiles are big enough,
+/// and the accent ring when it is selected. One press selects it; a double press opens it.
+fn tile(s: &State, i: usize) -> El {
+    let entry = &s.entries[i];
+    let cell = s.cell;
+    let label = entry.name.to_string();
+    let want = want_for(cell, s.scale);
+    // The viewer's photo carries the same id, so it grows out of this tile.
+    let mut area = el()
+        .matched(entry.path.to_string_lossy().into_owned())
+        .w_full()
+        .h(cell)
+        .radius(theme::RADIUS)
+        .fill(theme::surface());
+    let error = tile_error(&s.slots, entry, want);
+    if let Some(reason) = error {
+        area = area.child(failed_tile(&entry.name, reason));
+    } else if let Some(Slot::Ready(pixels)) = best_slot(&s.slots, &entry.path, want) {
+        area = area.pixels_fit(pixels, SurfaceFit::Fit);
+    }
+    if entry.kind == Kind::Video && error.is_none() {
+        area = area.child(play_badge(cell));
+    }
+
+    let mut children = vec![area];
+    if name_visible(cell) {
+        children.push(
+            row().w_full().h(NAME_H).center_y().child(
+                text(label.clone())
+                    .font(type_::LABEL)
+                    .color(theme::text())
+                    .truncate_middle(),
+            ),
+        );
+    }
+
+    let mut tile = col()
+        .size(cell, tile_h(cell))
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, theme::accent())
+        .press_scale(0.97)
+        .children(children);
+    if i == s.selected {
+        tile = tile.border(2.0, theme::accent());
+    }
+    tile.on_press(move |s: &mut State, tx: &mut Tx| {
+        s.apply(Action::Select(i), tx);
+        if tx.press_clicks() >= 2 {
+            s.apply(Action::Open, tx);
+        }
+    })
+}
+
+/// The scrolling virtual grid. Its tiles are keyed by path, so `Tx::scroll_into_view` finds them.
+fn grid_view(s: &State) -> El {
+    let cell = s.cell;
+    let scroll = col()
+        .key("grid-scroll")
+        .w_full()
+        .h_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    if s.entries.is_empty() {
+        return scroll.child(
+            row()
+                .key("grid-empty")
+                .w_full()
+                .h_full()
+                .center()
+                .child(text("Empty folder").font(type_::BODY).color(theme::muted())),
+        );
+    }
+    let grid = col()
+        .key("grid")
+        .w_full()
+        .gap(theme::GAP)
+        .on_layout_tx(on_grid_layout)
+        .virtual_grid(
+            s.entries.len(),
+            (cell, tile_h(cell)),
+            |s: &State, i| Cow::Owned(s.entries[i].path.to_string_lossy().into_owned()),
+            tile,
+        )
+        .virtual_grid_cols(s.cols.max(1))
+        .virtual_overscan(1.5, 0.25)
+        .on_wheel(on_grid_wheel)
+        .on_visible_rows_detail(on_visible_rows);
+    scroll.child(grid)
+}
+
+/// One top-bar button: a caption for the eye, a label for the screen reader, and its action.
+fn bar_button(key: &'static str, caption: &'static str, label: &'static str, action: Action) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, theme::accent())
+        .h_full()
+        .px(8.0)
+        .center()
+        .radius(theme::RADIUS)
+        .press_scale(0.96)
+        .hover_fill(theme::raised())
+        .on_press(move |s: &mut State, tx: &mut Tx| s.apply(action.clone(), tx))
+        .child(text(caption).font(type_::LABEL).color(theme::text()))
+}
+
+/// A zoom button, which also reveals the selected tile after the step.
+fn zoom_button(key: &'static str, caption: &'static str, label: &'static str, up: bool) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, theme::accent())
+        .h_full()
+        .px(8.0)
+        .center()
+        .radius(theme::RADIUS)
+        .press_scale(0.96)
+        .hover_fill(theme::raised())
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let action = if up { Action::ZoomIn } else { Action::ZoomOut };
+            zoom(s, action, tx);
+        })
+        .child(text(caption).font(type_::LABEL).color(theme::text()))
+}
+
+/// A sort choice; the active one is drawn in the accent colour.
+fn sort_button(key: &'static str, sort: Sort, active: bool) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("Sort by {}", sort_label(sort).to_lowercase()))
+        .focusable(true)
+        .focus_ring(2.0, 1.0, theme::accent())
+        .h_full()
+        .px(8.0)
+        .center()
+        .radius(theme::RADIUS)
+        .press_scale(0.96)
+        .hover_fill(theme::raised())
+        .on_press(move |s: &mut State, tx: &mut Tx| s.apply(Action::SetSort(sort), tx))
+        .child(text(sort_label(sort)).font(type_::LABEL).color(if active {
+            theme::accent()
+        } else {
+            theme::muted()
+        }))
+}
+
+/// The zoom slider: a track with a thumb at the current cell size. A drag sets the cell.
+fn zoom_slider(s: &State) -> El {
+    let max = s.grid_w.max(MIN_CELL);
+    let frac = ((s.cell - MIN_CELL) / (max - MIN_CELL).max(1.0)).clamp(0.0, 1.0);
+    col()
+        .key("zoom-slider")
+        .w(SLIDER_W)
+        .h(theme::TOP_BAR_H)
+        .role("slider")
+        .label("Thumbnail size")
+        .focusable(true)
+        .focus_ring(2.0, 1.0, theme::accent())
+        .on_drag(|s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+            if drag.w <= 0.0 {
+                return;
+            }
+            let max = s.grid_w.max(MIN_CELL);
+            let frac = (drag.x / drag.w).clamp(0.0, 1.0);
+            let cell = (MIN_CELL + frac * (max - MIN_CELL)).clamp(MIN_CELL, max);
+            if (cell - s.cell).abs() > 0.5 {
+                s.cell = cell;
+                s.request();
+                reveal(s, tx);
+            }
+        })
+        .child(
+            el().absolute(0.0, (theme::TOP_BAR_H - 4.0) * 0.5)
+                .w(SLIDER_W)
+                .h(4.0)
+                .radius(2.0)
+                .fill(theme::border()),
+        )
+        .child(
+            el().absolute(frac * (SLIDER_W - THUMB), (theme::TOP_BAR_H - THUMB) * 0.5)
+                .size(THUMB, THUMB)
+                .radius(THUMB * 0.5)
+                .fill(theme::accent()),
+        )
+}
+
+/// The clickable path: every folder from the root down, each going straight there.
+fn path_parts(s: &State) -> Vec<El> {
+    let mut parts: Vec<(String, PathBuf)> = Vec::new();
+    let mut path = PathBuf::new();
+    for component in s.dir.components() {
+        path.push(component.as_os_str());
+        let label = if component.as_os_str().is_empty() {
+            "/".to_string()
+        } else {
+            component.as_os_str().to_string_lossy().into_owned()
+        };
+        parts.push((label, path.clone()));
+    }
+    let last = parts.len().saturating_sub(1);
+    let mut out = Vec::new();
+    for (i, (label, folder)) in parts.into_iter().enumerate() {
+        let key: &'static str = match i {
+            0 => "crumb-0",
+            _ => "",
+        };
+        let current = i == last;
+        let mut crumb = row()
+            .role("button")
+            .label(format!("Go to {}", folder.display()))
+            .focusable(!current)
+            .focus_ring(2.0, 1.0, theme::accent())
+            .h_full()
+            .px(6.0)
+            .center()
+            .radius(theme::RADIUS)
+            .hover_fill(theme::raised());
+        if !key.is_empty() {
+            crumb = crumb.key(key);
+        }
+        if !current {
+            crumb = crumb.on_press(move |s: &mut State, tx: &mut Tx| {
+                s.apply(Action::Go(folder.clone()), tx);
+            });
+        }
+        out.push(
+            crumb.child(text(label).font(type_::LABEL).color(if current {
+                theme::text()
+            } else {
+                theme::muted()
+            })),
+        );
+        if !current {
+            out.push(
+                row()
+                    .h_full()
+                    .center()
+                    .child(text("›").font(type_::LABEL).color(theme::muted())),
+            );
+        }
+    }
+    out
+}
+
+/// The top bar: parent, the path, the item count, sort, and the zoom slider.
+fn top_bar(s: &State) -> El {
+    row()
+        .key("top-bar")
+        .w_full()
+        .h(theme::TOP_BAR_H)
+        .px(8.0)
+        .gap(4.0)
+        .center_y()
+        .fill(theme::surface())
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme::border())
+        .child(bar_button(
+            "up",
+            "Up",
+            "Go to the parent folder",
+            Action::Parent,
+        ))
+        .children(path_parts(s))
+        .child(
+            text(count_label(s.entries.len()))
+                .font(type_::LABEL)
+                .color(theme::muted()),
+        )
+        .child(el().grow(1.0))
+        .child(sort_button(
+            "sort-date",
+            Sort::DateDesc,
+            s.sort == Sort::DateDesc,
+        ))
+        .child(sort_button(
+            "sort-name",
+            Sort::NameAsc,
+            s.sort == Sort::NameAsc,
+        ))
+        .child(zoom_button("zoom-out", "−", "Zoom out", false))
+        .child(zoom_slider(s))
+        .child(zoom_button("zoom-in", "+", "Zoom in", true))
+}
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let body = if s.sidebar {
+        row()
+            .key("body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(sidebar::view(s, cx))
+            .child(grid_view(s))
+    } else {
+        row()
+            .key("body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(grid_view(s))
+    };
+    col()
+        .key("grid-screen")
+        .w_full()
+        .h_full()
+        .fill(theme::bg())
+        .on_layout_tx(on_root_layout)
+        .child(top_bar(s))
+        .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Entry, Screen, Tier};
+    use rune::{Env, Mods, Runtime, WheelEvent};
+    use std::collections::HashSet;
+    use std::ops::Range;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn make_entry(dir: &Path, index: usize, name: &str, kind: Kind) -> Entry {
+        Entry {
+            path: Arc::from(dir.join(name)),
+            name: Arc::from(name),
+            kind,
+            mtime: index as i64,
+            taken: index as i64,
+            size: 1,
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("fondly-grid-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn five_thousand_entries_mount_fewer_than_300_tiles() {
+        let dir = temp_dir("mount");
+        let mut s = State::new(dir.clone());
+        s.entries = (0..5_000)
+            .map(|i| make_entry(&dir, i, &format!("f{i:04}.jpg"), Kind::Image))
+            .collect();
+        let keys: HashSet<String> = s
+            .entries
+            .iter()
+            .map(|e| e.path.to_string_lossy().into_owned())
+            .collect();
+        let mut rt = Runtime::new(s, view, (1_200.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        let mounted = rt
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_ref().is_some_and(|k| keys.contains(k)))
+            .count();
+        assert!(mounted > 0, "no tiles mounted");
+        assert!(mounted < 300, "mounted {mounted} tiles");
+    }
+
+    #[test]
+    fn clicking_tile_3_selects_it() {
+        let dir = temp_dir("click");
+        let mut s = State::new(dir.clone());
+        s.entries = (0..8)
+            .map(|i| make_entry(&dir, i, &format!("f{i}.jpg"), Kind::Image))
+            .collect();
+        let mut rt = Runtime::new(s, view, (1_000.0, 700.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        let key = rt.state.entries[3].path.to_string_lossy().into_owned();
+        rt.click(&key);
+        assert_eq!(rt.state.selected, 3);
+    }
+
+    #[test]
+    fn double_click_on_video_opens_it_without_the_viewer() {
+        let dir = temp_dir("video");
+        let mut s = State::new(dir.clone());
+        s.entries = vec![
+            make_entry(&dir, 0, "a.jpg", Kind::Image),
+            make_entry(&dir, 1, "b.jpg", Kind::Image),
+            make_entry(&dir, 2, "clip.mp4", Kind::Video),
+            make_entry(&dir, 3, "c.jpg", Kind::Image),
+        ];
+        let mut rt = Runtime::new(s, view, (1_000.0, 700.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        let key = rt.state.entries[2].path.to_string_lossy().into_owned();
+        let video = PathBuf::from(&key);
+        rt.click(&key);
+        rt.click(&key);
+        let requests = rt.take_path_requests();
+        assert!(
+            requests.iter().any(|r| r.path == video),
+            "open_path not asked for: {requests:?}"
+        );
+        assert_eq!(rt.state.screen, Screen::Grid);
+    }
+
+    #[test]
+    fn best_slot_prefers_the_exact_want() {
+        let path: Arc<Path> = Arc::from(Path::new("/photos/a.jpg"));
+        let mut slots: HashMap<_, Slot> = HashMap::new();
+        slots.insert(
+            (Arc::clone(&path), Want::Thumb(Tier::Large)),
+            Slot::Ready(rune::Pixels::from_rgba(2, 2, vec![0; 16])),
+        );
+        slots.insert(
+            (Arc::clone(&path), Want::Thumb(Tier::XLarge)),
+            Slot::Ready(rune::Pixels::from_rgba(4, 4, vec![0; 64])),
+        );
+        let best = best_slot(&slots, &path, Want::Thumb(Tier::Large)).expect("a slot");
+        match best {
+            Slot::Ready(px) => assert_eq!(px.size(), (2, 2)),
+            Slot::Failed(_) => panic!("exact slot must win over a larger one"),
+        }
+    }
+
+    #[test]
+    fn best_slot_falls_back_to_the_largest_available() {
+        let path: Arc<Path> = Arc::from(Path::new("/photos/b.jpg"));
+        let mut slots: HashMap<_, Slot> = HashMap::new();
+        slots.insert(
+            (Arc::clone(&path), Want::Thumb(Tier::Normal)),
+            Slot::Ready(rune::Pixels::from_rgba(2, 2, vec![0; 16])),
+        );
+        slots.insert(
+            (Arc::clone(&path), Want::Thumb(Tier::XLarge)),
+            Slot::Ready(rune::Pixels::from_rgba(3, 3, vec![0; 36])),
+        );
+        slots.insert(
+            (Arc::clone(&path), Want::Px(4_096)),
+            Slot::Ready(rune::Pixels::from_rgba(5, 5, vec![0; 100])),
+        );
+        let best = best_slot(&slots, &path, Want::Thumb(Tier::XxLarge)).expect("a slot");
+        match best {
+            Slot::Ready(px) => assert_eq!(px.size(), (5, 5)),
+            Slot::Failed(_) => panic!("largest ready slot expected"),
+        }
+    }
+
+    #[test]
+    fn best_slot_keeps_a_failed_slot_visible() {
+        let path: Arc<Path> = Arc::from(Path::new("/photos/c.jpg"));
+        let mut slots: HashMap<_, Slot> = HashMap::new();
+        slots.insert(
+            (Arc::clone(&path), Want::Thumb(Tier::Normal)),
+            Slot::Failed(Arc::from("bad file")),
+        );
+        assert!(matches!(
+            best_slot(&slots, &path, Want::Thumb(Tier::Large)),
+            Some(Slot::Failed(_))
+        ));
+        assert!(
+            best_slot(
+                &slots,
+                Path::new("/photos/other.jpg"),
+                Want::Thumb(Tier::Large)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn names_hide_below_120_points() {
+        assert!(!name_visible(96.0));
+        assert!(!name_visible(119.9));
+        assert!(name_visible(120.0));
+        assert!(name_visible(400.0));
+    }
+
+    #[test]
+    fn count_and_sort_labels() {
+        assert_eq!(count_label(0), "0 items");
+        assert_eq!(count_label(1), "1 item");
+        assert_eq!(count_label(2), "2 items");
+        assert_eq!(sort_label(crate::types::Sort::DateDesc), "Date");
+        assert_eq!(sort_label(crate::types::Sort::NameAsc), "Name");
+    }
+
+    #[test]
+    fn columns_follow_the_grid_width() {
+        assert_eq!(cols_for(12.0, 200.0), 1);
+        assert_eq!(cols_for(212.0, 200.0), 1);
+        assert_eq!(cols_for(424.0, 200.0), 2);
+        assert_eq!(cols_for(636.0, 200.0), 3);
+        assert_eq!(cols_for(0.0, 200.0), 1);
+    }
+
+    /// Mounts `count` entries and lays out a stable first frame.
+    fn settle(count: usize) -> Runtime<State> {
+        let dir = temp_dir(&format!("settle-{count}"));
+        let mut s = State::new(dir.clone());
+        s.entries = (0..count)
+            .map(|i| make_entry(&dir, i, &format!("f{i:04}.jpg"), Kind::Image))
+            .collect();
+        let mut rt = Runtime::new(s, view, (1_200.0, 800.0), Env::new(true, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt
+    }
+
+    #[test]
+    fn ctrl_wheel_zooms_the_grid_one_step() {
+        let mut rt = settle(20);
+        assert_eq!(rt.state.cell, 200.0);
+        rt.wheel_event(WheelEvent::new(0.0, 6.0).at(600.0, 400.0).mods(Mods::CTRL));
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.cell - 240.0).abs() < 0.01, "{}", rt.state.cell);
+        rt.wheel_event(WheelEvent::new(0.0, -6.0).at(600.0, 400.0).mods(Mods::CTRL));
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.cell - 200.0).abs() < 0.01, "{}", rt.state.cell);
+    }
+
+    #[test]
+    fn scrolling_moves_the_visible_entry_range() {
+        let mut rt = settle(5_000);
+        let cols = rt.state.cols;
+        assert!(cols > 1, "cols {cols}");
+        let first = rt.state.visible.clone();
+        assert!(!first.is_empty(), "visible {first:?}");
+        assert_eq!(first.start % cols, 0);
+        rt.update(|_, tx| tx.scroll_to_y("grid-scroll", 900.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        let after = rt.state.visible.clone();
+        assert_ne!(after, first, "visible range did not change");
+        assert!(after.start > first.start, "visible {after:?}");
+        assert!(after.end <= 5_000, "visible {after:?}");
+        assert_eq!(after.start % cols, 0, "visible {after:?}");
+    }
+
+    #[test]
+    fn clicking_a_sidebar_folder_changes_it() {
+        let dir = temp_dir("sidebar-click");
+        let inner = dir.join("inner");
+        std::fs::create_dir_all(&inner).expect("create folder");
+        let mut s = State::new(dir.clone());
+        s.subdirs = vec![inner.clone()];
+        let mut rt = Runtime::new(s, view, (1_000.0, 700.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        let key = inner.to_string_lossy().into_owned();
+        rt.click(&key);
+        assert_eq!(rt.state.dir, inner);
+    }
+
+    /// The entries whose tiles are drawn inside the scroll viewport.
+    fn on_screen(rt: &Runtime<State>) -> Range<usize> {
+        let ([_, top, _, height], _) = rt.presented("grid-scroll").expect("viewport");
+        let shown: Vec<usize> = (0..rt.state.entries.len())
+            .filter(|&i| {
+                let key = rt.state.entries[i].path.to_string_lossy().into_owned();
+                rt.presented(&key)
+                    .is_some_and(|([_, y, _, h], _)| y + h > top && y < top + height)
+            })
+            .collect();
+        match (shown.first(), shown.last()) {
+            (Some(first), Some(last)) => *first..last + 1,
+            _ => 0..0,
+        }
+    }
+
+    #[test]
+    fn visible_matches_the_tiles_on_screen_at_the_top_and_the_end() {
+        let mut rt = settle(500);
+        assert_eq!(rt.state.visible, on_screen(&rt), "at the top");
+        rt.update(|s, tx| s.apply(Action::Last, tx));
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(on_screen(&rt).end, 500, "the last tile is on screen");
+        assert_eq!(rt.state.visible, on_screen(&rt), "at the end");
+    }
+
+    #[test]
+    fn a_plain_wheel_down_scrolls_the_grid() {
+        let mut rt = settle(500);
+        rt.wheel_event(WheelEvent::new(0.0, -600.0).at(600.0, 400.0));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.cell, 200.0);
+        assert!(rt.state.visible.start > 0, "{:?}", rt.state.visible);
+        assert_eq!(rt.state.visible, on_screen(&rt));
+    }
+
+    #[test]
+    fn an_empty_file_says_so() {
+        let mut entry = make_entry(&temp_dir("empty"), 0, "zero.jpg", Kind::Image);
+        let mut slots = HashMap::new();
+        let want = Want::Thumb(Tier::Large);
+        assert_eq!(tile_error(&slots, &entry, want), None);
+        slots.insert(
+            (entry.path.clone(), want),
+            Slot::Failed(Arc::from("bad file")),
+        );
+        assert_eq!(tile_error(&slots, &entry, want), Some("bad file"));
+        entry.size = 0;
+        assert_eq!(tile_error(&slots, &entry, want), Some("Empty file"));
+    }
+
+    #[test]
+    fn opening_a_photo_flies_it_out_of_its_tile() {
+        fn screens(s: &State, cx: &mut Cx<State>) -> El {
+            let screen = match s.screen {
+                Screen::Grid => view(s, cx),
+                Screen::Viewer => crate::ui::viewer::view(s, cx),
+            };
+            col().key("app").w_full().h_full().child(screen)
+        }
+        let dir = temp_dir("fly");
+        let mut s = State::new(dir.clone());
+        s.entries = vec![make_entry(&dir, 0, "a.jpg", Kind::Image)];
+        s.slots.insert(
+            (s.entries[0].path.clone(), want_for(s.cell, 1.0)),
+            Slot::Ready(rune::Pixels::from_rgba(200, 200, vec![0; 160_000])),
+        );
+        let mut rt = Runtime::new(s, screens, (1_200.0, 800.0), Env::new(true, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, tx| s.apply(Action::Open, tx));
+        rt.frame(1.0 / 60.0);
+        let early = rt.presented("photo").expect("photo").0[2];
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+        let settled = rt.presented("photo").expect("photo").0[2];
+        assert!(early < settled * 0.9, "no flight: {early} then {settled}");
+    }
 }
