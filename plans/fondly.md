@@ -270,7 +270,7 @@ Tick a card only after the orchestrator has rerun its done-check and read its di
 - [x] S4b state — 55214c5, 32 passed
 - [x] S5 grid — e488d30, 26 passed
 - [x] S6 viewer — 58515b4, 37 passed
-- [ ] S7 wiring
+- [x] S7 wiring — f09c9eb, 189 passed
 - [ ] S8 bench
 - [ ] S9 install
 - [ ] Verification 1 to 7
