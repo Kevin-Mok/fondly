@@ -202,6 +202,7 @@ Workers commit locally and never push. The orchestrator pushes after reading the
 - Implement `State::apply` for every `Action`. Only `apply`, the layout and visible-row handlers, and loader deliveries change state.
 - `keys::on_key` maps the Keys table to actions and returns true when it used the key. No other file maps keys.
 - `request` builds the job list for the current screen and passes it to `loader.replace`. Grid: visible, ahead, behind. Viewer: `Px(window longest side in device pixels)` for current, next, previous, plus `Px(8192)` for the current photo once zoom passes fit. Call it after any change to `cell`, `selected`, `screen`, `view`, `entries`, `win` or `visible`. Rune reports visible rows only when the range changes, so a zoom step alone would otherwise never ask for a sharper image.
+- `request` leaves out any job whose exact slot is already in `slots`, because the loader does not check. Leaving the viewer (`Back`, `Go`, `Parent`) removes its `Px` slots, and moving to another photo removes `Px` slots outside current, previous and next.
 - `ActualSize` uses the size of the `Px(8192)` slot, which is the original size. If it is not loaded, set `actual_pending`, request it, and apply it on arrival.
 - `Move`, `Row`, `First`, `Last`, `Select` clamp to the list and never wrap. In the viewer they also reset `view`.
 - `ZoomIn`, `ZoomOut`, `ZoomReset` change `cell` in the grid and `view` in the viewer (zooming about the window centre; pointer zoom calls `zoom::zoom_at` from the viewer itself).
@@ -265,7 +266,7 @@ Tick a card only after the orchestrator has rerun its done-check and read its di
 - [x] S1 folders — ce0d702, 8 passed
 - [x] S2 cache — 2649128, 13 passed
 - [x] S3 zoom math — 3d5a16c, 8 passed
-- [ ] S4 loader
+- [x] S4 loader — 26d471a, 18 passed
 - [ ] S4b state
 - [ ] S5 grid
 - [ ] S6 viewer
