@@ -97,6 +97,16 @@ fn cols_for(grid_w: f32, cell: f32) -> usize {
     (cols as usize).max(1)
 }
 
+/// The grid's width: the laid-out one, or before the first layout the one it is about to get, so
+/// the first frame already has the right columns.
+fn grid_width(s: &State, win_w: f32) -> f32 {
+    if s.grid_w > 0.0 {
+        return s.grid_w;
+    }
+    let sidebar = if s.sidebar { theme::SIDEBAR_W } else { 0.0 };
+    (win_w - sidebar - 2.0 * theme::GAP).max(0.0)
+}
+
 /// The tile height with room for a name, when names are shown.
 fn tile_h(cell: f32) -> f32 {
     cell + if name_visible(cell) { NAME_H } else { 0.0 }
@@ -244,7 +254,7 @@ fn tile(s: &State, i: usize) -> El {
     let mut children = vec![area];
     if name_visible(cell) {
         children.push(
-            row().w_full().h(NAME_H).center_y().child(
+            row().w_full().h(NAME_H).px(6.0).center_y().child(
                 text(label.clone())
                     .font(type_::LABEL)
                     .color(theme::text())
@@ -253,27 +263,34 @@ fn tile(s: &State, i: usize) -> El {
         );
     }
 
-    let mut tile = col()
+    if i == s.selected {
+        // Last, so the picture cannot cover the ring.
+        children.push(
+            el().absolute(0.0, 0.0)
+                .size(cell, tile_h(cell))
+                .radius(theme::RADIUS)
+                .border(2.0, theme::accent()),
+        );
+    }
+
+    col()
         .size(cell, tile_h(cell))
         .role("button")
         .label(label)
         .focusable(true)
         .focus_ring(2.0, 1.0, theme::accent())
         .press_scale(0.97)
-        .children(children);
-    if i == s.selected {
-        tile = tile.border(2.0, theme::accent());
-    }
-    tile.on_press(move |s: &mut State, tx: &mut Tx| {
-        s.apply(Action::Select(i), tx);
-        if tx.press_clicks() >= 2 {
-            s.apply(Action::Open, tx);
-        }
-    })
+        .children(children)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.apply(Action::Select(i), tx);
+            if tx.press_clicks() >= 2 {
+                s.apply(Action::Open, tx);
+            }
+        })
 }
 
 /// The scrolling virtual grid. Its tiles are keyed by path, so `Tx::scroll_into_view` finds them.
-fn grid_view(s: &State) -> El {
+fn grid_view(s: &State, grid_w: f32) -> El {
     let cell = s.cell;
     let scroll = col()
         .key("grid-scroll")
@@ -306,11 +323,11 @@ fn grid_view(s: &State) -> El {
             |s: &State, i| Cow::Owned(s.entries[i].path.to_string_lossy().into_owned()),
             tile,
         )
-        .virtual_grid_cols(s.cols.max(1))
+        .virtual_grid_cols(cols_for(grid_w, cell))
         .virtual_overscan(1.5, 0.25)
         .on_wheel(on_grid_wheel)
         .on_visible_rows_detail(on_visible_rows);
-    scroll.child(grid)
+    scroll.child(col().w_full().padding(theme::GAP).child(grid))
 }
 
 /// One top-bar button: a caption for the eye, a label for the screen reader, and its action.
@@ -375,8 +392,8 @@ fn sort_button(key: &'static str, sort: Sort, active: bool) -> El {
 }
 
 /// The zoom slider: a track with a thumb at the current cell size. A drag sets the cell.
-fn zoom_slider(s: &State) -> El {
-    let max = s.grid_w.max(MIN_CELL);
+fn zoom_slider(s: &State, grid_w: f32) -> El {
+    let max = grid_w.max(MIN_CELL);
     let frac = ((s.cell - MIN_CELL) / (max - MIN_CELL).max(1.0)).clamp(0.0, 1.0);
     col()
         .key("zoom-slider")
@@ -473,7 +490,7 @@ fn path_parts(s: &State) -> Vec<El> {
 }
 
 /// The top bar: parent, the path, the item count, sort, and the zoom slider.
-fn top_bar(s: &State) -> El {
+fn top_bar(s: &State, grid_w: f32) -> El {
     row()
         .key("top-bar")
         .w_full()
@@ -507,11 +524,12 @@ fn top_bar(s: &State) -> El {
             s.sort == Sort::NameAsc,
         ))
         .child(zoom_button("zoom-out", "−", "Zoom out", false))
-        .child(zoom_slider(s))
+        .child(zoom_slider(s, grid_w))
         .child(zoom_button("zoom-in", "+", "Zoom in", true))
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let grid_w = grid_width(s, cx.window_size().0);
     let body = if s.sidebar {
         row()
             .key("body")
@@ -519,14 +537,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .grow(1.0)
             .min_h(0.0)
             .child(sidebar::view(s, cx))
-            .child(grid_view(s))
+            .child(grid_view(s, grid_w))
     } else {
         row()
             .key("body")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(grid_view(s))
+            .child(grid_view(s, grid_w))
     };
     col()
         .key("grid-screen")
@@ -534,7 +552,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(theme::bg())
         .on_layout_tx(on_root_layout)
-        .child(top_bar(s))
+        .child(top_bar(s, grid_w))
         .child(body)
 }
 
@@ -856,5 +874,35 @@ mod tests {
         }
         let settled = rt.presented("photo").expect("photo").0[2];
         assert!(early < settled * 0.9, "no flight: {early} then {settled}");
+    }
+
+    #[test]
+    fn the_first_frame_already_has_every_column() {
+        let dir = temp_dir("first");
+        let mut s = State::new(dir.clone());
+        s.entries = (0..40)
+            .map(|i| make_entry(&dir, i, &format!("f{i}.jpg"), Kind::Image))
+            .collect();
+        let mut rt = Runtime::new(s, view, (1_200.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let place = |rt: &Runtime<State>, i: usize| {
+            let key = rt.state.entries[i].path.to_string_lossy().into_owned();
+            rt.presented(&key).expect("tile").0
+        };
+        let (first, second) = (place(&rt, 0), place(&rt, 1));
+        assert_eq!(first[1], second[1], "tiles 0 and 1 share a row");
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(place(&rt, 1), second, "the layout does not jump");
+    }
+
+    #[test]
+    fn tiles_keep_a_gap_from_the_sidebar_and_the_top_bar() {
+        let rt = settle(40);
+        let key = rt.state.entries[0].path.to_string_lossy().into_owned();
+        let (tile, _) = rt.presented(&key).expect("tile");
+        assert!(tile[0] >= theme::SIDEBAR_W + theme::GAP - 0.5, "{tile:?}");
+        assert!(tile[1] >= theme::TOP_BAR_H + theme::GAP - 0.5, "{tile:?}");
     }
 }
