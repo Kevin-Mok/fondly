@@ -30,7 +30,8 @@ const UNSET: i64 = i64::MIN;
 const DIRTY: i64 = i64::MIN + 1;
 /// Largest viewer zoom, matching `State`'s own limit.
 const MAX_ZOOM: f32 = 32.0;
-/// Wheel points that make one `e` of zoom: wheel up (negative `dy`) zooms in.
+/// Wheel points that make one `e` of zoom: wheel up (positive `dy`, content moving down) zooms
+/// in.
 const WHEEL_RATE: f32 = 200.0;
 
 thread_local! {
@@ -167,7 +168,8 @@ fn clamp_pan(s: &State, pan: [f32; 2]) -> Option<[f32; 2]> {
 }
 
 /// Zooms about the wheel pointer, clamped to the fit and the maximum, and refits the pan at
-/// `1.0` while keeping the rotation.
+/// `1.0` while keeping the rotation. A positive `dy` is wheel up, content moving down, so it
+/// zooms in.
 fn wheel_zoom(s: &mut State, e: &WheelEvent, win: [f32; 2]) -> bool {
     if !e.dy.is_finite() || e.dy == 0.0 {
         return false;
@@ -175,7 +177,7 @@ fn wheel_zoom(s: &mut State, e: &WheelEvent, win: [f32; 2]) -> bool {
     let Some(img) = drawn_size(s) else {
         return false;
     };
-    let wanted = (s.view.zoom * (-e.dy / WHEEL_RATE).exp()).clamp(1.0, MAX_ZOOM);
+    let wanted = (s.view.zoom * (e.dy / WHEEL_RATE).exp()).clamp(1.0, MAX_ZOOM);
     let mut next = zoom_at(s.view, wanted / s.view.zoom, [e.x, e.y], win, img);
     next.zoom = wanted;
     if wanted <= 1.0 {
@@ -843,7 +845,8 @@ mod tests {
         let (before, _) = rt.presented("photo").expect("photo");
         let pointer = [600.0, 350.0];
 
-        rt.wheel_event(WheelEvent::new(0.0, -100.0).at(pointer[0], pointer[1]));
+        // Wheel up moves content down, so `dy` is positive.
+        rt.wheel_event(WheelEvent::new(0.0, 100.0).at(pointer[0], pointer[1]));
         rt.frame(1.0 / 60.0);
 
         assert!(
@@ -868,13 +871,13 @@ mod tests {
         let mut plain = runtime(vec![image("a.jpg")], 0);
         plain.update(|s, _| fill_slot(s, Want::Px(2048), pixels(4000, 3000)));
         plain.frame(0.0);
-        plain.wheel_event(WheelEvent::new(0.0, -100.0).at(600.0, 350.0));
+        plain.wheel_event(WheelEvent::new(0.0, 100.0).at(600.0, 350.0));
         plain.frame(1.0 / 60.0);
 
         let mut ctrl = runtime(vec![image("a.jpg")], 0);
         ctrl.update(|s, _| fill_slot(s, Want::Px(2048), pixels(4000, 3000)));
         ctrl.frame(0.0);
-        ctrl.wheel_event(WheelEvent::new(0.0, -100.0).at(600.0, 350.0).mods(Mods {
+        ctrl.wheel_event(WheelEvent::new(0.0, 100.0).at(600.0, 350.0).mods(Mods {
             ctrl: true,
             ..Mods::NONE
         }));
@@ -882,6 +885,28 @@ mod tests {
 
         assert!(ctrl.state.view.zoom > 1.0);
         assert_eq!(ctrl.state.view, plain.state.view);
+    }
+
+    #[test]
+    fn wheel_up_zooms_in_and_wheel_down_zooms_out() {
+        let mut rt = runtime(vec![image("a.jpg")], 0);
+        rt.update(|s, _| fill_slot(s, Want::Px(2048), pixels(4000, 3000)));
+        rt.frame(0.0);
+
+        // Rolling away from the user (wheel up) moves content down: a positive `dy`, so it
+        // zooms in. A negative `dy` is wheel down and zooms out.
+        rt.wheel_event(WheelEvent::new(0.0, 100.0).at(500.0, 350.0));
+        rt.frame(1.0 / 60.0);
+        let zoomed_in = rt.state.view.zoom;
+        assert!(zoomed_in > 1.0, "wheel up zooms in: {:?}", rt.state.view);
+
+        rt.wheel_event(WheelEvent::new(0.0, -40.0).at(500.0, 350.0));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.view.zoom < zoomed_in && rt.state.view.zoom > 1.0,
+            "wheel down zooms out: {:?}",
+            rt.state.view
+        );
     }
 
     #[test]
@@ -897,7 +922,7 @@ mod tests {
         });
         rt.frame(0.0);
 
-        rt.wheel_event(WheelEvent::new(0.0, -500.0).at(500.0, 350.0));
+        rt.wheel_event(WheelEvent::new(0.0, 500.0).at(500.0, 350.0));
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.view.zoom, 32.0, "zoom clamps at 32");
         assert_eq!(rt.state.view.quarter_turns, 1);
@@ -922,7 +947,7 @@ mod tests {
             }
         });
         rt.frame(0.0);
-        rt.wheel_event(WheelEvent::new(0.0, 500.0).at(0.0, 0.0));
+        rt.wheel_event(WheelEvent::new(0.0, -500.0).at(0.0, 0.0));
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.view.zoom, 1.0, "zoom clamps at fit");
         assert_eq!(rt.state.view.pan, [0.0, 0.0], "fit resets the pan");

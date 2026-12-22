@@ -206,11 +206,14 @@ impl State {
             return;
         }
         match action {
-            Action::ZoomIn => self.zoom(true),
-            Action::ZoomOut => self.zoom(false),
+            Action::ZoomIn => self.zoom(true, tx),
+            Action::ZoomOut => self.zoom(false, tx),
             Action::ZoomReset => {
                 match self.screen {
-                    Screen::Grid => self.cell = DEFAULT_CELL,
+                    Screen::Grid => {
+                        self.cell = DEFAULT_CELL;
+                        self.keep_selection_in_view(tx);
+                    }
                     Screen::Viewer => {
                         self.view = View {
                             quarter_turns: self.view.quarter_turns,
@@ -260,11 +263,12 @@ impl State {
         }
     }
 
-    fn zoom(&mut self, up: bool) {
+    fn zoom(&mut self, up: bool, tx: &mut Tx) {
         match self.screen {
             Screen::Grid => {
                 let max = self.grid_w.max(MIN_CELL);
                 self.cell = step(self.cell, up, max);
+                self.keep_selection_in_view(tx);
             }
             Screen::Viewer => {
                 let step = if up { VIEWER_STEP } else { 1.0 / VIEWER_STEP };
@@ -293,6 +297,13 @@ impl State {
             }
         }
         self.request();
+    }
+
+    /// Scrolls the grid to the selected tile, with the key `Back` reveals.
+    fn keep_selection_in_view(&self, tx: &mut Tx) {
+        if let Some(e) = self.entries.get(self.selected) {
+            tx.scroll_into_view(e.path.to_string_lossy().into_owned());
+        }
     }
 
     /// The largest loaded image size for the selected photo, for zooming about the centre.
@@ -939,6 +950,32 @@ mod tests {
         assert!(s.cell <= 1_000.0);
         s.apply(Action::ZoomReset, &mut tx);
         assert_eq!(s.cell, DEFAULT_CELL);
+    }
+
+    #[test]
+    fn grid_zoom_keeps_the_selected_tile_in_view() {
+        let tmp = TempDir::new("zoom-scroll");
+        for (i, n) in ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]
+            .iter()
+            .enumerate()
+        {
+            tmp.file(n, 1_700_000_100 + i as u64);
+        }
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.grid_w = 1_000.0;
+        s.selected = 3;
+        let key = s.entries[3].path.to_string_lossy().into_owned();
+        for action in [Action::ZoomIn, Action::ZoomOut, Action::ZoomReset] {
+            let mut tx = Tx::default();
+            s.apply(action, &mut tx);
+            let reveal = tx
+                .cold()
+                .and_then(|cold| cold.scroll_to.last())
+                .expect("zooming scrolls the selected tile into view");
+            assert_eq!(reveal.key, key, "same key Back uses");
+        }
     }
 
     #[test]
