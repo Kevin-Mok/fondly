@@ -267,7 +267,7 @@ Tick a card only after the orchestrator has rerun its done-check and read its di
 - [x] S2 cache — 2649128, 13 passed
 - [x] S3 zoom math — 3d5a16c, 8 passed
 - [x] S4 loader — 26d471a, 18 passed
-- [ ] S4b state
+- [x] S4b state — 55214c5, 32 passed
 - [ ] S5 grid
 - [ ] S6 viewer
 - [ ] S7 wiring
