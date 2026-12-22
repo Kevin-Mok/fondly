@@ -245,6 +245,15 @@ fn heic_tool(path: &Path, side: u32) -> Option<Rgba> {
     }
 }
 
+/// The `scale` filter both ffmpeg decoders share.
+///
+/// It fits the image in a `side` box but never enlarges it: `scale={side}:{side}` alone blew a
+/// 320x180 frame up to 8192x4608. `force_original_aspect_ratio=decrease` still keeps the
+/// aspect ratio, so a 320x180 frame in a 128 box comes back 128x72.
+fn scale_filter(side: u32) -> String {
+    format!("scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease")
+}
+
 /// Opened both damaged JPEGs here when Rune's decoder rejected them.
 fn ffmpeg_open(path: &Path, side: u32) -> Option<Rgba> {
     let mut cmd = Command::new("ffmpeg");
@@ -259,9 +268,7 @@ fn ffmpeg_open(path: &Path, side: u32) -> Option<Rgba> {
         .arg("-frames:v")
         .arg("1")
         .arg("-vf")
-        .arg(format!(
-            "scale={side}:{side}:force_original_aspect_ratio=decrease"
-        ))
+        .arg(scale_filter(side))
         .arg("-f")
         .arg("image2pipe")
         .arg("-c:v")
@@ -300,9 +307,7 @@ pub fn video_frame(path: &Path, max_side: u32) -> Result<Rgba, String> {
             .arg("-frames:v")
             .arg("1")
             .arg("-vf")
-            .arg(format!(
-                "scale={side}:{side}:force_original_aspect_ratio=decrease"
-            ))
+            .arg(scale_filter(side))
             .arg("-f")
             .arg("image2pipe")
             .arg("-c:v")
@@ -955,6 +960,32 @@ mod tests {
             centre[1] > 90 && centre[0] < 60 && centre[2] < 60,
             "halfway frame should be green, got {centre:?}"
         );
+    }
+
+    #[test]
+    fn video_frame_never_enlarges_a_small_video() {
+        let path = fixtures().join("one-keyframe.mp4");
+        // 320x180, so a 64 and a 128 box shrink it and 8192 must leave it alone.
+        let small = video_frame(&path, 64).unwrap();
+        assert_eq!((small.0, small.1), (64, 36));
+        let medium = video_frame(&path, 128).unwrap();
+        assert_eq!(medium.0.max(medium.1), 128);
+        let huge = video_frame(&path, 8192).unwrap();
+        assert_eq!((huge.0, huge.1), (320, 180), "8192 must not enlarge it");
+    }
+
+    #[test]
+    fn ffmpeg_open_never_enlarges_a_damaged_photo() {
+        let path = fixtures().join("truncated.jpg");
+        // 640x480: ffmpeg must open it without the 8192 box blowing it up.
+        let huge = ffmpeg_open(&path, 8192).expect("ffmpeg opens the damaged photo");
+        assert_eq!((huge.0, huge.1), (640, 480), "8192 must not enlarge it");
+        let small = ffmpeg_open(&path, 128).expect("ffmpeg opens the damaged photo");
+        assert_eq!(small.0.max(small.1), 128);
+        // The same through the public decoder that picks ffmpeg for these two files.
+        let bytes = fs::read(&path).unwrap();
+        let got = decode(&path, &bytes, 8192).unwrap();
+        assert_eq!((got.0, got.1), (640, 480));
     }
 
     #[test]

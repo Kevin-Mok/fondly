@@ -13,7 +13,7 @@ use fondly::zoom::{self, View};
 use rune::{App, AppSpec, Color, Cx, El, Tx, col, el, row, spacer, text};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Instant;
 
 const USAGE: &str = "\
@@ -429,20 +429,53 @@ fn decode_fixture(path: &Path, kind: Kind, side: u32) -> Slot {
     }
 }
 
-/// Fills every fixture's slot for the screen so a one-frame snapshot is never blank.
-fn preload_scene(s: &mut State, want: Want) {
-    let side = match want {
+/// The side length `want` stands for.
+fn want_side(want: Want) -> u32 {
+    match want {
         Want::Thumb(tier) => tier as u32,
         Want::Px(px) => px,
+    }
+}
+
+/// Fills one fixture's slot for `want` so a one-frame snapshot is never blank.
+fn preload_one(s: &mut State, at: usize, want: Want) {
+    let entry = &s.entries[at];
+    let slot = decode_fixture(&entry.path, entry.kind, want_side(want));
+    s.slots.insert((entry.path.clone(), want), slot);
+}
+
+/// Fills every fixture's slot for the screen so a one-frame snapshot is never blank.
+fn preload_scene(s: &mut State, want: Want) {
+    for at in 0..s.entries.len() {
+        preload_one(s, at, want);
+    }
+}
+
+/// The entry index the viewer draws, when there is one.
+fn selected_index(s: &State) -> Option<usize> {
+    (!s.entries.is_empty()).then(|| s.selected.min(s.entries.len() - 1))
+}
+
+/// The selected fixture and its two neighbours at `want`, the windows `State::jobs` asks for
+/// in the viewer.
+fn preload_viewer(s: &mut State, want: Want) {
+    let Some(current) = selected_index(s) else {
+        return;
     };
-    let items: Vec<(Arc<Path>, Kind)> = s
-        .entries
-        .iter()
-        .map(|entry| (entry.path.clone(), entry.kind))
-        .collect();
-    for (path, kind) in items {
-        let slot = decode_fixture(&path, kind, side);
-        s.slots.insert((path, want), slot);
+    let len = s.entries.len();
+    let at = [current.checked_sub(1), Some(current), Some(current + 1)]
+        .into_iter()
+        .flatten()
+        .filter(|&at| at < len);
+    for index in at {
+        preload_one(s, index, want);
+    }
+}
+
+/// Only the selected fixture, for the full-size window a zoomed viewer asks for.
+fn preload_selected(s: &mut State, want: Want) {
+    if let Some(current) = selected_index(s) {
+        preload_one(s, current, want);
     }
 }
 
@@ -466,21 +499,21 @@ fn scene_grid_large(s: &mut State) {
 }
 
 fn scene_viewer(s: &mut State) {
-    scene_grid(s);
+    fill_from_disk(s, fixtures());
     // The default window size, which is what the first layout will report.
     s.win = [1200.0, 800.0];
-    let want = viewer_want(s);
-    preload_scene(s, want);
     if let Some(at) = s.entries.iter().position(|e| e.kind == Kind::Image) {
         s.selected = at;
         s.screen = Screen::Viewer;
     }
+    let want = viewer_want(s);
+    preload_viewer(s, want);
 }
 
 fn scene_viewer_zoomed(s: &mut State) {
     scene_viewer(s);
     s.view.zoom = 2.0;
-    preload_scene(s, Want::Px(8192));
+    preload_selected(s, Want::Px(8192));
 }
 
 fn scene_confirm_delete(s: &mut State) {
@@ -781,14 +814,35 @@ mod tests {
         let mut state = State::new(std::env::temp_dir());
         scene_viewer(&mut state);
         let want = viewer_want(&state);
-        for entry in &state.entries {
-            if entry.kind == Kind::Image && entry.size > 0 {
-                assert!(
-                    state.slots.contains_key(&(entry.path.clone(), want)),
-                    "{} has no viewer slot",
-                    entry.name
-                );
-            }
+        assert!(!state.entries.is_empty());
+        // The selected photo and its two neighbours, exactly as the viewer asks for them.
+        for (at, entry) in state.entries.iter().enumerate() {
+            let near = at.abs_diff(state.selected) <= 1;
+            assert_eq!(
+                state.slots.contains_key(&(entry.path.clone(), want)),
+                near,
+                "{} at {at} must {}have a viewer slot",
+                entry.name,
+                if near { "" } else { "not " }
+            );
+        }
+    }
+
+    #[test]
+    fn the_zoomed_viewer_scene_decodes_only_the_selected_photo_full_size() {
+        let mut state = State::new(std::env::temp_dir());
+        scene_viewer_zoomed(&mut state);
+        assert!(!state.entries.is_empty());
+        // One 8192 window for the selected photo, never for every fixture.
+        for (at, entry) in state.entries.iter().enumerate() {
+            assert_eq!(
+                state
+                    .slots
+                    .contains_key(&(entry.path.clone(), Want::Px(8192))),
+                at == state.selected,
+                "{} at {at}: only the selected photo may be decoded at 8192",
+                entry.name
+            );
         }
     }
 
