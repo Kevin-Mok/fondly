@@ -204,10 +204,10 @@ pub fn decode(path: &Path, bytes: &[u8], max_side: u32) -> Result<Rgba, String> 
         return Err(format!("{}: empty file", path.display()));
     }
     let side = max_side.clamp(1, 8192);
-    if is_heic(bytes) {
-        if let Some(image) = heic_decode(path, bytes, side) {
-            return Ok(image);
-        }
+    if is_heic(bytes)
+        && let Some(image) = heic_decode(path, bytes, side)
+    {
+        return Ok(image);
     }
     if let Some(image) = contain(bytes, side) {
         return Ok(image);
@@ -325,10 +325,10 @@ pub fn video_frame(path: &Path, max_side: u32) -> Result<Rgba, String> {
             .arg("-c:v")
             .arg("png")
             .arg("-");
-        if let Some(bytes) = run_limited(&mut cmd, Duration::from_secs(20)) {
-            if let Some(image) = contain(&bytes, side) {
-                return Ok(image);
-            }
+        if let Some(bytes) = run_limited(&mut cmd, Duration::from_secs(20))
+            && let Some(image) = contain(&bytes, side)
+        {
+            return Ok(image);
         }
     }
     Err(format!("{}: ffmpeg gave no frame", path.display()))
@@ -635,12 +635,11 @@ fn png_text_value(png: &[u8], key: &str) -> Option<String> {
         let len = u32::from_be_bytes([png[at], png[at + 1], png[at + 2], png[at + 3]]) as usize;
         let kind = png.get(at + 4..at + 8)?;
         let data = png.get(at + 8..at + 8 + len)?;
-        if kind == b"tEXt" {
-            if let Some(sep) = data.iter().position(|&b| b == 0) {
-                if &data[..sep] == key.as_bytes() {
-                    return Some(String::from_utf8_lossy(&data[sep + 1..]).into_owned());
-                }
-            }
+        if kind == b"tEXt"
+            && let Some(sep) = data.iter().position(|&b| b == 0)
+            && &data[..sep] == key.as_bytes()
+        {
+            return Some(String::from_utf8_lossy(&data[sep + 1..]).into_owned());
         }
         if kind == b"IEND" {
             return None;
