@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,19 +27,30 @@ fn tier_dir(tier: Tier) -> &'static str {
 }
 
 /// `$XDG_CACHE_HOME/thumbnails`, or `~/.cache/thumbnails`.
+///
+/// A relative `XDG_CACHE_HOME` or `HOME` is ignored, and the result is always
+/// absolute, so a thumbnail can never be written inside a folder of photos.
 pub fn cache_root() -> PathBuf {
     let xdg = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty());
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
-    root_from(xdg.as_deref(), home.as_deref())
+    root_from(xdg.as_deref(), home.as_deref(), &std::env::temp_dir())
 }
 
-fn root_from(xdg: Option<&OsStr>, home: Option<&OsStr>) -> PathBuf {
-    match xdg {
-        Some(dir) => PathBuf::from(dir).join("thumbnails"),
-        None => PathBuf::from(home.unwrap_or_else(|| OsStr::new(".")))
-            .join(".cache")
-            .join("thumbnails"),
+fn root_from(xdg: Option<&OsStr>, home: Option<&OsStr>, temp: &Path) -> PathBuf {
+    let absolute = |value: Option<&OsStr>| value.map(PathBuf::from).filter(|p| p.is_absolute());
+    if let Some(dir) = absolute(xdg) {
+        return dir.join("thumbnails");
     }
+    if let Some(dir) = absolute(home) {
+        return dir.join(".cache").join("thumbnails");
+    }
+    // Even the last resort must be absolute: `temp_dir()` honours a relative `TMPDIR`.
+    let temp = if temp.is_absolute() {
+        temp.to_path_buf()
+    } else {
+        PathBuf::from("/tmp")
+    };
+    temp.join("thumbnails")
 }
 
 pub fn uri(path: &Path) -> String {
@@ -134,7 +145,7 @@ pub fn write(root: &Path, path: &Path, mtime: i64, tier: Tier, image: &Rgba) -> 
         ],
     )?;
     let dir = root.join(tier_dir(tier));
-    fs::create_dir_all(&dir)?;
+    create_private_dir(&dir)?;
     let target = cache_file(root, path, tier);
     let tmp = dir.join(format!(
         ".{}-{}-{}.tmp",
@@ -161,6 +172,13 @@ pub fn write(root: &Path, path: &Path, mtime: i64, tier: Tier, image: &Rgba) -> 
     result
 }
 
+/// Creates `dir` and its missing parents with mode 0700. Folders that already
+/// exist are left exactly as they are.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700).create(dir)
+}
+
 /// Decode RGBA bytes contained in a `side` box.
 fn contain(bytes: &[u8], side: u32) -> Option<Rgba> {
     if bytes.is_empty() || side == 0 {
@@ -173,23 +191,10 @@ fn contain(bytes: &[u8], side: u32) -> Option<Rgba> {
 pub fn quick(path: &Path, head: &[u8]) -> Option<Rgba> {
     if is_heic(head) {
         let out = temp_out("png").ok()?;
-        let status = Command::new("heif-thumbnailer")
-            .arg("-s")
-            .arg("512")
-            .arg(path)
-            .arg(&out)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let image = match status {
-            Ok(status) if status.success() => {
-                fs::read(&out).ok().and_then(|png| contain(&png, 4096))
-            }
-            _ => None,
-        };
-        let _ = fs::remove_file(&out);
-        return image;
+        let mut cmd = Command::new("heif-thumbnailer");
+        cmd.arg("-s").arg("512").arg(path).arg(&out);
+        let png = run_tool(&mut cmd, &out, TOOL_LIMIT)?;
+        return contain(&png, 4096);
     }
     let tiff = jpeg_exif_tiff(head)?;
     let (offset, len, orientation) = exif_preview(tiff)?;
@@ -220,47 +225,24 @@ pub fn decode(path: &Path, bytes: &[u8], max_side: u32) -> Result<Rgba, String> 
 
 /// HEIC through the libheif tools, falling back to Rune's own decoder.
 fn heic_decode(path: &Path, bytes: &[u8], side: u32) -> Option<Rgba> {
-    let image = if side <= 1024 {
+    heic_tool(path, side).or_else(|| contain(bytes, side))
+}
+
+/// One timed run of `heif-thumbnailer` or `heif-convert`.
+fn heic_tool(path: &Path, side: u32) -> Option<Rgba> {
+    if side <= 1024 {
         let out = temp_out("png").ok()?;
-        let status = Command::new("heif-thumbnailer")
-            .arg("-p")
-            .arg("-s")
-            .arg(side.to_string())
-            .arg(path)
-            .arg(&out)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let image = match status {
-            Ok(status) if status.success() => {
-                fs::read(&out).ok().and_then(|png| contain(&png, side))
-            }
-            _ => None,
-        };
-        let _ = fs::remove_file(&out);
-        image
+        let mut cmd = Command::new("heif-thumbnailer");
+        cmd.arg("-p").arg("-s").arg(side.to_string()).arg(path).arg(&out);
+        let png = run_tool(&mut cmd, &out, TOOL_LIMIT)?;
+        contain(&png, side)
     } else {
         let out = temp_out("jpg").ok()?;
-        let status = Command::new("heif-convert")
-            .arg("-q")
-            .arg("92")
-            .arg(path)
-            .arg(&out)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let image = match status {
-            Ok(status) if status.success() => {
-                fs::read(&out).ok().and_then(|jpg| contain(&jpg, side))
-            }
-            _ => None,
-        };
-        let _ = fs::remove_file(&out);
-        image
-    };
-    image.or_else(|| contain(bytes, side))
+        let mut cmd = Command::new("heif-convert");
+        cmd.arg("-q").arg("92").arg(path).arg(&out);
+        let jpg = run_tool(&mut cmd, &out, TOOL_LIMIT)?;
+        contain(&jpg, side)
+    }
 }
 
 /// Opened both damaged JPEGs here when Rune's decoder rejected them.
@@ -285,7 +267,8 @@ fn ffmpeg_open(path: &Path, side: u32) -> Option<Rgba> {
         .arg("-c:v")
         .arg("png")
         .arg("-");
-    let bytes = run_limited(&mut cmd, Duration::from_secs(20))?;
+    let out = temp_out("bin").ok()?;
+    let bytes = run_tool(&mut cmd, &out, TOOL_LIMIT)?;
     contain(&bytes, side)
 }
 
@@ -325,7 +308,11 @@ pub fn video_frame(path: &Path, max_side: u32) -> Result<Rgba, String> {
             .arg("-c:v")
             .arg("png")
             .arg("-");
-        if let Some(bytes) = run_limited(&mut cmd, Duration::from_secs(20))
+        let out = match temp_out("bin") {
+            Ok(out) => out,
+            Err(_) => continue,
+        };
+        if let Some(bytes) = run_tool(&mut cmd, &out, TOOL_LIMIT)
             && let Some(image) = contain(&bytes, side)
         {
             return Ok(image);
@@ -335,61 +322,67 @@ pub fn video_frame(path: &Path, max_side: u32) -> Result<Rgba, String> {
 }
 
 fn probe_duration(path: &Path) -> f64 {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .output();
-    match out {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+    let Ok(out) = temp_out("txt") else {
+        return 0.0;
+    };
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(path);
+    match run_tool(&mut cmd, &out, TOOL_LIMIT) {
+        Some(bytes) => String::from_utf8_lossy(&bytes)
             .trim()
             .parse()
             .unwrap_or(0.0),
-        _ => 0.0,
+        None => 0.0,
     }
 }
 
-/// Runs `cmd` with stdout in a temp file, killing it after `limit`.
-fn run_limited(cmd: &mut Command, limit: Duration) -> Option<Vec<u8>> {
-    let out = temp_out("png").ok()?;
-    let file = fs::File::create(&out).ok()?;
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::from(file))
-        .stderr(Stdio::null());
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(_) => {
-            let _ = fs::remove_file(&out);
-            return None;
+/// Every external tool gets at most this long, so one damaged file cannot
+/// block a worker forever.
+const TOOL_LIMIT: Duration = Duration::from_secs(20);
+
+/// Runs `cmd` with `stdout` in `out`, killing it after `limit`.
+///
+/// The tools that are handed `out` as their own last argument (`heif-thumbnailer`,
+/// `heif-convert`) write it themselves and leave `stdout` empty, which is fine:
+/// either way the file is read once and always deleted. A timeout, a failed
+/// spawn or a non-zero exit is a plain `None`, so the caller falls through to
+/// the next decoder exactly as for any other tool failure.
+fn run_tool(cmd: &mut Command, out: &Path, limit: Duration) -> Option<Vec<u8>> {
+    let status = (|| {
+        let file = fs::File::create(out).ok()?;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        let deadline = Instant::now() + limit;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {}
+                Err(_) => break None,
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-    };
-    let deadline = Instant::now() + limit;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {}
-            Err(_) => break None,
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    let bytes = fs::read(&out).ok();
-    let _ = fs::remove_file(&out);
-    match status {
-        Some(status) if status.success() => bytes,
+    })();
+    let bytes = match status {
+        Some(status) if status.success() => fs::read(out).ok(),
         _ => None,
-    }
+    };
+    let _ = fs::remove_file(out);
+    bytes
 }
 
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -711,15 +704,76 @@ mod tests {
 
     #[test]
     fn cache_root_uses_xdg_then_home() {
+        let temp = Path::new("/tmp/fallback");
         assert_eq!(
-            root_from(Some(OsStr::new("/tmp/xdg")), Some(OsStr::new("/h/k"))),
+            root_from(Some(OsStr::new("/tmp/xdg")), Some(OsStr::new("/h/k")), temp),
             PathBuf::from("/tmp/xdg/thumbnails")
         );
         assert_eq!(
-            root_from(None, Some(OsStr::new("/h/k"))),
+            root_from(None, Some(OsStr::new("/h/k")), temp),
             PathBuf::from("/h/k/.cache/thumbnails")
         );
-        assert_eq!(root_from(None, None), PathBuf::from("./.cache/thumbnails"));
+        // A relative value would land next to the photos, so it is ignored.
+        assert_eq!(
+            root_from(Some(OsStr::new("relative")), Some(OsStr::new("/h/k")), temp),
+            PathBuf::from("/h/k/.cache/thumbnails")
+        );
+        assert_eq!(
+            root_from(
+                Some(OsStr::new("relative")),
+                Some(OsStr::new("also/relative")),
+                temp
+            ),
+            PathBuf::from("/tmp/fallback/thumbnails")
+        );
+        assert_eq!(
+            root_from(
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+                Path::new("/tmp/other")
+            ),
+            PathBuf::from("/tmp/other/thumbnails")
+        );
+        // Never relative, whatever the environment says.
+        for root in [
+            root_from(Some(OsStr::new("/tmp/xdg")), None, temp),
+            root_from(None, Some(OsStr::new("/h/k")), temp),
+            root_from(Some(OsStr::new("rel")), None, temp),
+            root_from(None, Some(OsStr::new("rel")), temp),
+            root_from(None, None, temp),
+        ] {
+            assert!(root.is_absolute(), "{root:?} must be absolute");
+        }
+    }
+
+    #[test]
+    fn run_tool_kills_a_hung_child_and_deletes_its_output() {
+        let tmp = TmpDir::new("tool-timeout");
+        let out = tmp.path().join("out.bin");
+
+        let mut hung = Command::new("sleep");
+        hung.arg("5");
+        let started = Instant::now();
+        let bytes = run_tool(&mut hung, &out, Duration::from_millis(100));
+        assert!(bytes.is_none(), "a killed tool has no output");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the limit must end the child, not wait for it"
+        );
+        assert!(!out.exists(), "the output file must always be deleted");
+
+        let mut ok = Command::new("sh");
+        ok.arg("-c").arg("printf hi");
+        assert_eq!(
+            run_tool(&mut ok, &out, TOOL_LIMIT).as_deref(),
+            Some(b"hi".as_slice())
+        );
+        assert!(!out.exists());
+
+        let mut failing = Command::new("sh");
+        failing.arg("-c").arg("printf hi; exit 1");
+        assert!(run_tool(&mut failing, &out, TOOL_LIMIT).is_none());
+        assert!(!out.exists());
     }
 
     #[test]
@@ -795,6 +849,56 @@ mod tests {
         // 320x240 scaled into the 256 px Large box, so the mtime-less PNG is accepted and usable.
         let got = read(root, photo, 0, Tier::Large).unwrap();
         assert_eq!((got.0, got.1), (256, 192));
+    }
+
+    #[test]
+    fn read_rejects_an_older_png_without_mtime() {
+        let tmp = TmpDir::new("older-no-mtime");
+        let root = tmp.path();
+        let photo = Path::new("/photos/three.jpg");
+        let file = cache_file(root, photo, Tier::Large);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::copy(fixtures().join("gradient.png"), &file).unwrap();
+        assert!(
+            png_text_value(&fs::read(&file).unwrap(), "Thumb::MTime").is_none()
+        );
+        let png_secs = file_secs(&file).unwrap();
+        // The original is newer than the mtime-less PNG, so it cannot be its thumbnail.
+        assert!(read(root, photo, png_secs + 1, Tier::Large).is_none());
+    }
+
+    #[test]
+    fn cache_folders_are_created_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let tmp = TmpDir::new("private");
+        let root = tmp.path().join("cache");
+        write(
+            &root,
+            Path::new("/photos/four.jpg"),
+            1_700_000_000,
+            Tier::Normal,
+            &solid(2, 2, [0, 0, 0, 255]),
+        )
+        .unwrap();
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&root.join("normal")), 0o700);
+
+        // A folder that already exists keeps its own mode.
+        let existing = tmp.path().join("existing");
+        fs::create_dir_all(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        write(
+            &existing,
+            Path::new("/photos/four.jpg"),
+            1_700_000_000,
+            Tier::Large,
+            &solid(2, 2, [0, 0, 0, 255]),
+        )
+        .unwrap();
+        assert_eq!(mode(&existing), 0o755);
+        assert_eq!(mode(&existing.join("large")), 0o700);
     }
 
     #[test]
