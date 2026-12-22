@@ -6,7 +6,7 @@ next, zoom, rotation, full screen and delete-to-Trash.
 
 This is an early build. It is developed against the design, contract and
 budgets in [`plans/fondly.md`](plans/fondly.md); that plan is the reference for
-scope and performance targets.
+scope and performance targets. The targets have not been measured on the finished app yet.
 
 ## What it does
 
@@ -59,7 +59,8 @@ A bad path prints an error and exits with status 2.
 ## Build
 
 Fondly is written in Rust and uses the pinned [Rune](https://github.com/anomalyco/rune)
-revision in `Cargo.toml`. It runs on Linux X11 with a working GPU/OpenGL driver.
+revision in `Cargo.toml`. It runs on Linux X11 and draws with
+Vulkan, so it needs a working Vulkan driver.
 
 Requirements:
 
@@ -122,6 +123,8 @@ previews.
 ## Limitations
 
 - **Linux X11 only.** Wayland and other platforms are not supported.
+- Opening a bookmark on a disconnected automounted drive can freeze the window
+  until the mount times out.
 - Videos open in an external player instead of playing in the app.
 - The grid shows the current folder only, not a recursive view.
 - Rotation is a view operation; files are never rewritten.

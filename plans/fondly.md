@@ -272,7 +272,7 @@ Tick a card only after the orchestrator has rerun its done-check and read its di
 - [x] S6 viewer — 58515b4, 37 passed
 - [x] S7 wiring — f09c9eb, 189 passed
 - [ ] S8 bench
-- [ ] S9 install
+- [x] S9 install — fab34a6, desktop-file-validate exits 0
 - [ ] Verification 1 to 7
 
 ## Verification
