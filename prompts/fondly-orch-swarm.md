@@ -32,17 +32,20 @@ the next, because every later card builds on the merged `main`.
 
 | Wave | Cards | Worktree / branch | Owned files |
 |---|---|---|---|
-| 1 | S2, S3 | `.worktrees/fondly-s2`, `.worktrees/fondly-s3` | `src/thumbs.rs`; `src/zoom.rs` |
-| 2 | S4 | `.worktrees/fondly-s4` | `src/loader.rs` |
-| 3 | S4b | `.worktrees/fondly-s4b` | `src/state.rs`, `src/keys.rs` |
-| 4 | S5, S6 | `.worktrees/fondly-s5`, `.worktrees/fondly-s6` | `src/ui/grid.rs`, `src/ui/sidebar.rs`; `src/ui/viewer.rs` |
-| 5 | S7, then S8, then S9 | `.worktrees/fondly-s7`, `-s8`, `-s9` | per plan table |
+| 1 | S2, S3 | `.worktrees/thumbnail-cache`, `.worktrees/zoom-math` | `src/thumbs.rs`; `src/zoom.rs` |
+| 2 | S4 | `.worktrees/photo-loader` | `src/loader.rs` |
+| 3 | S4b | `.worktrees/app-state` | `src/state.rs`, `src/keys.rs` |
+| 4 | S5, S6 | `.worktrees/photo-grid`, `.worktrees/photo-viewer` | `src/ui/grid.rs`, `src/ui/sidebar.rs`; `src/ui/viewer.rs` |
+| 5 | S7, then S8, then S9 | `.worktrees/app-wiring`, `.worktrees/speed-bench`, `.worktrees/app-installer` | per plan table |
+
+Name each worker, branch and status update by its task name from the table, never by
+a card code. The code is only the `handoff-sa` argument.
 
 Per card launch, from the repo root:
 
 ```
-git worktree add .worktrees/fondly-<card> -b fondly-<card> main
-handoff-sa plans/fondly.md <CARD> --dir .worktrees/fondly-<card> &
+git worktree add .worktrees/<task-name> -b <task-name> main
+handoff-sa plans/fondly.md <CARD> --dir .worktrees/<task-name> &
 ```
 
 `handoff-sa` prints `log: <path>` first. Read `tail -n 20 <log>`, then `wait`.
@@ -56,11 +59,11 @@ Never poll with sleep loops. Never launch two cards that share a file.
    test weakened to pass, any new dependency, any push.
 3. `git rebase main`, resolve conflicts by keeping `main`'s already-merged
    contract, rerun the done-check, then in the main checkout
-   `git merge --ff-only fondly-<card>`.
+   `git merge --ff-only <task-name>`.
 4. Rerun the done-check on `main`.
 5. `bash .local/leak-check.sh` clean, tick Progress with the commit and the
    `N passed` line, commit, `git push git@github.com:Kevin-Mok/fondly.git main`.
-6. `git worktree remove .worktrees/fondly-<card>`.
+6. `git worktree remove .worktrees/<task-name>`.
 
 Fail: relaunch once with `--retry-note "<the failing output>"`.
 Second fail: stop, keep the worktree, post an 8-line summary.
@@ -93,6 +96,6 @@ Second fail: stop, keep the worktree, post an 8-line summary.
 
 ## Report to Kevin
 
-Per card: card id, PASS or FAIL, commit SHA, the done-check line, out-of-scope
+Per card: task name, PASS or FAIL, commit SHA, the done-check line, out-of-scope
 files, log path. After each wave: which cards merged, what `main` now runs, what
 is still stub. Never claim green without the fresh command output.
