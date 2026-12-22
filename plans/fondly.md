@@ -262,7 +262,7 @@ opencode run -m 'opendesign/deepseek-v4.1-flash-eco' "$(sed "s/{{CARD}}/$C/g" pr
 Tick a card only after the orchestrator has rerun its done-check and read its diff. Add the commit and the `N passed` line.
 
 - [ ] C0 spike: contract committed; scrolling and idle CPU open
-- [ ] S1 folders
+- [x] S1 folders — ce0d702, 8 passed
 - [ ] S2 cache
 - [ ] S3 zoom math
 - [ ] S4 loader
