@@ -592,7 +592,7 @@ two files. It never applies them.
   that comes back as `current_filter`. Each wait ends after 10 seconds. All child processes stop at
   the end, also on failure.
 - **Done-check:** `/usr/bin/python3 -m py_compile scripts/test_portal_chain.py` exits 0. After the
-  merge, `dbus-run-session -- /usr/bin/python3 scripts/test_portal_chain.py` prints `OK`.
+  merge, `XDG_RUNTIME_DIR=$(mktemp -d) dbus-run-session -- /usr/bin/python3 scripts/test_portal_chain.py` prints `OK`.
 - **Commit:** `test(portal): check the full portal chain`
 
 ### Live check (Kevin and orchestrator, after going live)
@@ -655,6 +655,23 @@ The prompt is in that file; it is not repeated here.
   ban on sudo and live portal services. Left out: GIMP, rename, copy and move.
 - **Residual Risks:** the contracts commit carries the risk. A wrong signature there costs several
   workers a retry. Cards 5 and 9 are the largest; if one passes 50k tokens, the orchestrator splits it.
+
+## Progress
+
+- [x] Cards 0 to 12 and 14 merged into `feat/file-picker`, 2026-12-23.
+- [x] Card 13 merged into `linux-config`. The live i3 config is not managed by chezmoi there, so its
+      rule was added by hand.
+- [x] `scripts/install.sh --portal` run for the current user.
+- [ ] Root step: copy `packaging/fondly.portal`, then restart `xdg-desktop-portal`.
+- [ ] Live check in Chrome.
+
+Evidence: `cargo test` 340 and 43 passed, none ignored; clippy clean; `test_fondly_portal.py` 18
+tests OK; `test_portal_chain.py` OK. On a hidden Xvfb display the real window returned four files
+from a drag box, saved with Enter, and wrote no result on Esc.
+
+Changed while merging: only the icon and name of a list row count as the file, so a drag box can
+start in the blank space beside them. In a folder picker, a folder is returned only when it was
+chosen, not when it is merely highlighted by default. Links are listed as what they point to.
 
 ## Verification
 
