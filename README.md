@@ -1,14 +1,81 @@
 # Fondly
 
-A native dark photo browser and viewer for Linux X11. Fondly shows one folder
-at a time as a thumbnail grid, then opens a photo full screen with previous,
-next, zoom, rotation, full screen and delete-to-Trash. Every file type is
-listed, and Fondly can also act as the system file picker for apps such as
-Chrome.
+A native, fast photo browser and viewer for Linux X11, written in Rust. Fondly
+opens one folder at a time as a thumbnail grid, then a photo full screen with
+previous, next, zoom, rotation, full screen and delete-to-Trash. Every file
+type is listed, folder tiles preview what they hold, and Fondly can stand in
+for the GTK Open and Save dialogs that Chrome, Electron apps and snaps show.
 
-This is an early build. It is developed against the design, contract and
-budgets in [`plans/fondly.md`](plans/fondly.md); that plan is the reference for
-scope and performance targets. The targets have not been measured on the finished app yet.
+It is for people who want a keyboard-first way to look through large photo
+folders without a heavyweight library app, and for anyone who wants a compact,
+readable example of a Rust desktop app drawn on the GPU. This is an early
+build, developed against the design, contract and budgets in
+[`plans/fondly.md`](plans/fondly.md). That plan is the reference for scope and
+performance targets, which have not been measured on the finished app yet.
+
+## Screenshots
+
+![Grid view: folder tiles with photo mosaics, marked files, an open tile menu and the status bar](docs/screenshots/grid.jpg)
+
+*The grid. Folder tiles lead in name order and draw a mosaic of photos from
+inside, marked files wear an accent ring, the tile menu opens in place, and the
+status bar counts folders, files and size.*
+
+![Viewer: a photo filling the window, a floating toolbar and a peek of the previous and next photos](docs/screenshots/viewer.jpg)
+
+*The viewer. The photo fills the window, a peek of the neighbouring photos sits
+at the edges, and the floating toolbar holds zoom, fit, prev, next, full screen,
+rotate and delete.*
+
+![List view with thumbnails and Name, Ext, Modified, Created, Size, Length and Items columns](docs/screenshots/list.jpg)
+
+*The list view. Every entry keeps its thumbnail, a click on a column header
+sorts it, and non-photo files such as a zip or a Markdown note are first-class
+rows.*
+
+These images come from the app's own headless snapshot scenes with a demo photo
+set from [Lorem Picsum](https://picsum.photos) (Unsplash licence). No personal
+photos are included.
+
+## Tech Stack And Why Chosen
+
+- **Rust, edition 2024, with the toolchain pinned in `rust-toolchain.toml`.**
+  The result is one binary with no runtime or package-manager dependency,
+  memory safety across the filesystem code, and predictable speed in large
+  folders. The release profile in `Cargo.toml` keeps thin LTO and strips
+  symbols.
+- **The pinned [Rune](https://github.com/anomalyco/rune) revision in
+  `Cargo.toml`.** Rune draws the interface with Vulkan on X11 and supplies the
+  virtual grid, EXIF-upright decoding, image loading and headless PNG snapshots.
+  That keeps Fondly's own code on browsing behaviour instead of window and canvas
+  plumbing.
+- **The freedesktop thumbnail cache** (`$XDG_CACHE_HOME/thumbnails`). Previews
+  are ordinary thumbnails that file managers and other viewers already create and
+  reuse, so Fondly never invents a private cache format and warms a cache other
+  apps can read.
+- **An XDG desktop portal bridge** (`packaging/fondly-portal`, Python plus D-Bus)
+  for the Open and Save dialogs. Apps keep their own dialogs; the bridge asks
+  Fondly for the path instead and falls back to GTK when Fondly is missing.
+- **Optional system decoders** (`heif-thumbnailer`, `heif-convert`, `ffmpeg`,
+  `ffprobe`). HEIC and video previews use mature external tools when they are
+  installed, so the core dependency stays small.
+- **Rust tests plus Rune snapshot scenes.** Unit tests cover the model and the
+  key handling, and offscreen `--snap` scenes render whole screens to PNG, so UI
+  changes can be checked on a machine with no display.
+
+## Contents
+
+- [Screenshots](#screenshots)
+- [Tech Stack And Why Chosen](#tech-stack-and-why-chosen)
+- [What it does](#what-it-does)
+- [Usage](#usage)
+- [Keys](#keys)
+- [Build](#build)
+- [Install](#install)
+- [System file picker](#system-file-picker)
+- [The thumbnail cache](#the-thumbnail-cache)
+- [Limitations](#limitations)
+- [License](#license)
 
 ## What it does
 
@@ -71,7 +138,8 @@ fondly PATH         # a folder opens the grid; a file opens the viewer
 fondly --cache DIR  # build previews for DIR and its subfolders, no window
 ```
 
-A bad path prints an error and exits with status 2.
+A bad path prints an error and exits with status 2. `fondly --help` prints the
+full usage, including the `--pick` options that the portal bridge runs.
 
 ## Keys
 
