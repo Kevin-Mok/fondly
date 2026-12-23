@@ -46,12 +46,15 @@ fn window(s: &State, cx: &Cx<State>) -> [f32; 2] {
     if w > 0.0 && h > 0.0 { [w, h] } else { s.win }
 }
 
-/// The previous index, if any. Never wraps.
+/// The previous index, if any. Never wraps. Test-only: the peeks go through [`State::neighbour`],
+/// which skips files with no preview, and this pins the plain arithmetic it was built from.
+#[cfg(test)]
 fn prev_index(selected: usize) -> Option<usize> {
     selected.checked_sub(1)
 }
 
-/// The next index, if any. Never wraps.
+/// The next index, if any. Never wraps. Test-only, as [`prev_index`].
+#[cfg(test)]
 fn next_index(selected: usize, len: usize) -> Option<usize> {
     (selected + 1 < len).then_some(selected + 1)
 }
@@ -425,7 +428,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         });
     root = pan_drag(root);
     root = root.child(photo(s, win));
-    if let Some(prev) = prev_index(s.selected).and_then(|i| s.entries.get(i)) {
+    // Peeks use the same neighbour rule as the keys, so a file with no preview never peeks.
+    if let Some(prev) = s.neighbour(s.selected, -1).and_then(|i| s.entries.get(i)) {
         root = root.child(peek(
             &s.slots,
             &prev.path,
@@ -435,7 +439,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             Action::Move(-1),
         ));
     }
-    if let Some(next) = next_index(s.selected, s.entries.len()).and_then(|i| s.entries.get(i)) {
+    if let Some(next) = s.neighbour(s.selected, 1).and_then(|i| s.entries.get(i)) {
         root = root.child(peek(
             &s.slots,
             &next.path,
@@ -1150,6 +1154,42 @@ mod tests {
                 button.key
             );
         }
+    }
+
+    #[test]
+    fn peeks_skip_other_files() {
+        // A non-media file at either end must not become the peek there.
+        let mut rt = runtime(vec![image("a.jpg"), entry("b.txt", Kind::Other)], 0);
+        rt.frame(0.0);
+        assert!(!showing(&rt, "peek-prev"));
+        assert!(
+            !showing(&rt, "peek-next"),
+            "b.txt has no preview, so there is no next peek"
+        );
+
+        let mut rt = runtime(vec![entry("b.txt", Kind::Other), image("a.jpg")], 1);
+        rt.frame(0.0);
+        assert!(
+            !showing(&rt, "peek-prev"),
+            "b.txt has no preview, so there is no previous peek"
+        );
+        assert!(!showing(&rt, "peek-next"));
+
+        // In the middle, the peek is the media file beyond the other one.
+        let mut rt = runtime(
+            vec![image("a.jpg"), entry("b.txt", Kind::Other), image("c.jpg")],
+            0,
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.neighbour(0, 1),
+            Some(2),
+            "the neighbour of a.jpg is c.jpg, not b.txt"
+        );
+        assert!(
+            showing(&rt, "peek-next"),
+            "the peek skips b.txt and shows c.jpg"
+        );
     }
 
     fn opening_view(s: &State, cx: &mut Cx<State>) -> El {
