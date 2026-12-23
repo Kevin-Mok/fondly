@@ -878,7 +878,8 @@ Tick a card only after its done-check passed, its diff was read and the branch w
   as the rules for counting tests allow)
 - [x] folder-loader `ebc545f`, `6 passed`, full suite 187 + 36
 - [x] folder-grid `1cf7b76`, `6 passed`, full suite 193 + 36
-- [ ] folder-scenes
+- [x] folder-scenes `cb53acb`, `4 passed` on `src/main.rs`, full suite 193 + 39. Both scenes
+  rendered and match the Design section: mosaics, badges, "No photos", muted toggle when hidden
 - [ ] nav-history
 - [ ] type-ahead
 - [ ] sort-options
