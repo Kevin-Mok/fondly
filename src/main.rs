@@ -341,7 +341,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(error_toast(error));
     }
     root.on_window_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
-        if focused {
+        // A scene opens its menu before the window reports focus, and a focus rescan would
+        // close it before the snapshot frame. A menu stays open until Esc or a press closes it.
+        if focused && s.menu.is_none() {
             s.apply(Action::Rescan, tx);
         }
     })
@@ -655,6 +657,9 @@ fn scene_grid_marks(s: &mut State) {
 /// The `grid` scene with the tile menu open on the third entry.
 fn scene_context_menu(s: &mut State) {
     scene_grid(s);
+    // A scene builds before the first layout, so it must say the window size itself, or
+    // `menu_origin` clamps the menu into the corner of a zero-sized window.
+    s.win = [1200.0, 800.0];
     let mut tx = Tx::default();
     s.apply(Action::OpenMenu(2, [300.0, 240.0]), &mut tx);
 }
@@ -684,6 +689,7 @@ mod tests {
     use fondly::loader::Outcome;
     use fondly::state::State;
     use fondly::types::{Kind, Screen};
+    use rune::{Env, Runtime};
     use std::path::{Path, PathBuf};
 
     fn fixtures() -> PathBuf {
@@ -1011,6 +1017,36 @@ mod tests {
                 .expect("a marked file is listed");
             assert_ne!(entry.kind, Kind::Folder, "{} is a folder", entry.name);
         }
+    }
+
+    #[test]
+    fn the_context_menu_scene_opens_inside_the_window() {
+        let mut state = State::new(std::env::temp_dir());
+        scene_context_menu(&mut state);
+        // The scene names its window before any layout, so the menu is not clamped to a corner.
+        assert_eq!(
+            state.win,
+            [1200.0, 800.0],
+            "the scene leaves the window size at its default"
+        );
+        let mut rt = Runtime::new(state, view, (1200.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        // A `--snap` run reports window focus, which rescans the folder. The scene's menu
+        // must still be open on the frame that is captured.
+        rt.window_focus(true);
+        rt.frame(1.0 / 60.0);
+        let menu = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("menu-open"))
+            .expect("the scene mounts no menu-open row");
+        assert!(
+            (menu.rect[2] - 168.0).abs() < 0.5,
+            "menu width {}",
+            menu.rect[2]
+        );
+        assert!((menu.rect[0] - 300.0).abs() < 1.0, "menu x {}", menu.rect[0]);
+        assert!((menu.rect[1] - 240.0).abs() < 1.0, "menu y {}", menu.rect[1]);
     }
 
     #[test]
