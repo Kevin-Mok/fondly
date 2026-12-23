@@ -120,6 +120,14 @@ fn column_sort_key(column: Column) -> SortKey {
     }
 }
 
+/// Numbers sit at the right of their column, in the header as in the rows.
+fn column_align(column: Column) -> Align {
+    match column {
+        Column::Size | Column::Length | Column::Items => Align::End,
+        _ => Align::Start,
+    }
+}
+
 /// Length and Items do not sort: their values would need every file in the folder read first.
 fn sorts(column: Column) -> bool {
     !matches!(column, Column::Length | Column::Items)
@@ -162,7 +170,7 @@ fn header_sort(column: Column, current: Sort) -> Option<Sort> {
 }
 
 /// One header cell that sorts: same active marker and caption rule as `sort_button`.
-fn sort_header(s: &State, column: Column) -> El {
+fn sort_header(s: &State, column: Column, width: f32) -> El {
     let key = column_sort_key(column);
     let active = crate::types::key(s.sort) == key;
     let title = column_title(column);
@@ -171,7 +179,8 @@ fn sort_header(s: &State, column: Column) -> El {
     } else {
         title.to_string()
     };
-    let cell = row()
+    row()
+        .w(width)
         .key(column_key(column))
         .role("button")
         .label(format!("Sort by {}", title.to_lowercase()))
@@ -196,13 +205,10 @@ fn sort_header(s: &State, column: Column) -> El {
                 } else {
                     theme::muted()
                 })
+                .grow(1.0)
+                .align(column_align(column))
                 .truncate_middle(),
-        );
-    if column == Column::Name {
-        cell.grow(1.0).min_w(0.0)
-    } else {
-        cell.w(column_width(column))
-    }
+        )
 }
 
 /// A header cell that does not sort: muted and inert, but right-clickable through the bar.
@@ -217,6 +223,8 @@ fn plain_header(column: Column) -> El {
             text(column_title(column))
                 .font(type_::LABEL)
                 .color(theme::muted())
+                .grow(1.0)
+                .align(column_align(column))
                 .truncate_middle(),
         )
 }
@@ -226,7 +234,11 @@ fn header(s: &State, width: f32) -> El {
     let mut cells = row().key("list-header-cells").w_full().h_full();
     for column in shown_columns(s, width) {
         cells = if sorts(column) {
-            cells.child(sort_header(s, column))
+            let cell_w = match column {
+                Column::Name => name_width(s, width),
+                _ => column_width(column),
+            };
+            cells.child(sort_header(s, column, cell_w))
         } else {
             cells.child(plain_header(column))
         };
@@ -356,7 +368,6 @@ fn cell_text(s: &State, entry: &Entry, column: Column) -> String {
 /// A fixed-width row cell. Size, Length and Items are right aligned.
 fn value_cell(s: &State, entry: &Entry, column: Column) -> El {
     let width = column_width(column);
-    let right = matches!(column, Column::Size | Column::Length | Column::Items);
     row().w(width).h_full().px(8.0).center_y().child(
         text(cell_text(s, entry, column))
             .font(type_::LABEL)
@@ -366,7 +377,7 @@ fn value_cell(s: &State, entry: &Entry, column: Column) -> El {
                 theme::text()
             })
             .grow(1.0)
-            .align(if right { Align::End } else { Align::Start })
+            .align(column_align(column))
             .truncate_middle(),
     )
 }
@@ -481,7 +492,7 @@ pub fn view(s: &State, grid_w: f32) -> El {
     let width = grid_w.max(1.0);
     col()
         .key("list-view")
-        .w_full()
+        .grow(1.0)
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
@@ -652,6 +663,46 @@ mod tests {
             "the menu did not turn Length on"
         );
         assert!(mounted(&rt, "col-length"), "the Length header is not drawn");
+    }
+
+    #[test]
+    fn headers_line_up_with_their_columns() {
+        let (dir, mut s) = media_state("align");
+        s.columns.extend([Column::Length, Column::Items]);
+        let width = 1000.0;
+        let mut rt = Runtime::new(
+            s,
+            |s: &State, _: &mut rune::Cx<State>| {
+                // Beside a sidebar, as the window draws it.
+                row()
+                    .w_full()
+                    .h_full()
+                    .child(el().w(200.0).h_full())
+                    .child(view(s, 1000.0))
+            },
+            (200.0 + width + 2.0 * select::MARGIN, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (list, _) = rt.presented("list-view").expect("the list");
+        assert!((list[0] - 200.0).abs() < 1.0, "the list starts at {}", list[0]);
+        assert!(
+            (list[2] - width - 2.0 * select::MARGIN).abs() < 1.0,
+            "the list is {} wide, past the window's edge",
+            list[2]
+        );
+        let mut x = 200.0 + select::MARGIN;
+        for column in shown_columns(&rt.state, width) {
+            let (rect, _) = rt.presented(column_key(column)).expect("a header");
+            assert!((rect[0] - x).abs() < 1.0, "{column:?} at {} not {x}", rect[0]);
+            x += if column == Column::Name {
+                name_width(&rt.state, width)
+            } else {
+                column_width(column)
+            };
+        }
+        assert!((x - 200.0 - select::MARGIN - width).abs() < 1.0, "the last one ends the row");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

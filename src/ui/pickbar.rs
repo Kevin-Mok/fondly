@@ -9,7 +9,9 @@ use rune::{Color, El, Tx, col, el, row, text, text_input};
 use std::path::Path;
 
 /// The height of the bar's controls, in points.
-const CONTROL_H: f32 = 22.0;
+const CONTROL_H: f32 = 28.0;
+/// The height of the bar, in points: taller than the status bar, as it holds a text field.
+const BAR_H: f32 = 44.0;
 
 /// The label of the filter in use, or of the first one when the request names none.
 fn filter_label(pick: &Pick) -> Option<&str> {
@@ -25,7 +27,7 @@ pub fn view(s: &State, pick: &Pick) -> El {
     let mut bar = row()
         .key("pick-bar")
         .w_full()
-        .h(theme::STATUS_BAR_H)
+        .h(BAR_H)
         .px(12.0)
         .gap(8.0)
         .center_y()
@@ -93,6 +95,7 @@ fn name_field(s: &State) -> El {
         .grow(1.0)
         .max_w(420.0)
         .px(8.0)
+        .py(5.0)
         .radius(theme::RADIUS)
         .fill(theme::raised())
         .caret(theme::accent(), theme::accent().alpha(0.25))
