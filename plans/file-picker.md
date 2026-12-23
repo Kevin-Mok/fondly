@@ -662,8 +662,8 @@ The prompt is in that file; it is not repeated here.
 - [x] Card 13 merged into `linux-config`. The live i3 config is not managed by chezmoi there, so its
       rule was added by hand.
 - [x] `scripts/install.sh --portal` run for the current user.
-- [ ] Root step: copy `packaging/fondly.portal`, then restart `xdg-desktop-portal`.
-- [ ] Live check in Chrome.
+- [x] Root step: `packaging/fondly.portal` installed and `xdg-desktop-portal` restarted.
+- [x] Live check: the user reported it looks good. The individual cases below were not each recorded.
 
 Evidence: `cargo test` 340 and 43 passed, none ignored; clippy clean; `test_fondly_portal.py` 18
 tests OK; `test_portal_chain.py` OK. On a hidden Xvfb display the real window returned four files
