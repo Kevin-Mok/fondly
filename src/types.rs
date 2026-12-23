@@ -86,4 +86,6 @@ pub enum Action {
     SetSort(Sort),
     /// List the folder again, keeping the selection by path.
     Rescan,
+    /// Show or hide folder tiles, listing the folder again.
+    ToggleFolders,
 }

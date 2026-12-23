@@ -12,6 +12,15 @@ const VIDEO_EXT: &[&str] = &["mp4", "mov", "mkv", "webm", "m4v"];
 
 /// Subfolders and media files directly inside `dir`.
 pub fn list(dir: &Path, sort: Sort) -> io::Result<(Vec<PathBuf>, Vec<Entry>)> {
+    let (folders, entries) = list_full(dir, sort)?;
+    let paths = folders.iter().map(|e| e.path.to_path_buf()).collect();
+    Ok((paths, entries))
+}
+
+/// Folders and media files directly inside `dir`, as entries. Folders come first in natural
+/// name order. A folder entry has `Kind::Folder`, `size` 0, and the folder's own mtime in both
+/// `mtime` and `taken`.
+pub fn list_full(dir: &Path, sort: Sort) -> io::Result<(Vec<Entry>, Vec<Entry>)> {
     let mut folders = Vec::new();
     let mut entries = Vec::new();
 
@@ -24,9 +33,22 @@ pub fn list(dir: &Path, sort: Sort) -> io::Result<(Vec<PathBuf>, Vec<Entry>)> {
         }
         let path = item.path();
         let meta = item.metadata()?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
 
         if meta.is_dir() {
-            folders.push(path);
+            folders.push(Entry {
+                path: Arc::from(path.as_path()),
+                name: Arc::from(&*name),
+                kind: Kind::Folder,
+                mtime,
+                taken: mtime,
+                size: 0,
+            });
             continue;
         }
         if !meta.is_file() {
@@ -35,12 +57,6 @@ pub fn list(dir: &Path, sort: Sort) -> io::Result<(Vec<PathBuf>, Vec<Entry>)> {
         let Some(kind) = kind_of(&name) else {
             continue;
         };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
         entries.push(Entry {
             path: Arc::from(path.as_path()),
             name: Arc::from(&*name),
@@ -51,7 +67,9 @@ pub fn list(dir: &Path, sort: Sort) -> io::Result<(Vec<PathBuf>, Vec<Entry>)> {
         });
     }
 
-    folders.sort_by(|a, b| natural_cmp(name_of(a), name_of(b)).then_with(|| a.cmp(b)));
+    folders.sort_by(|a, b| {
+        natural_cmp(name_of(&a.path), name_of(&b.path)).then_with(|| a.path.cmp(&b.path))
+    });
 
     match sort {
         Sort::NameAsc => {
@@ -67,6 +85,17 @@ pub fn list(dir: &Path, sort: Sort) -> io::Result<(Vec<PathBuf>, Vec<Entry>)> {
     }
 
     Ok((folders, entries))
+}
+
+/// What a listing shows: the folders when they are shown, then the files.
+pub fn shown_entries(show_folders: bool, folders: Vec<Entry>, files: Vec<Entry>) -> Vec<Entry> {
+    if show_folders {
+        let mut shown = folders;
+        shown.extend(files);
+        shown
+    } else {
+        files
+    }
 }
 
 /// Label and folder for each usable line of a GTK bookmarks file, without touching any folder.
@@ -475,6 +504,79 @@ mod tests {
                 "c_20220101_000000.jpg",
             ]
         );
+    }
+
+    fn set_dir_mtime(path: &Path, secs: u64) {
+        let f = fs::File::open(path).expect("open temp dir");
+        let t = UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        f.set_times(fs::FileTimes::new().set_modified(t))
+            .expect("set dir mtime");
+    }
+
+    #[test]
+    fn list_folder_entries_come_first_in_natural_order() {
+        let tmp = TempDir::new("folders-order");
+        tmp.dir("10");
+        tmp.dir("2");
+        tmp.file("a.jpg", 1);
+        for sort in [Sort::NameAsc, Sort::DateDesc] {
+            let (folders, files) = list_full(tmp.path(), sort).expect("list_full");
+            // Natural order, the order the folder tile list and the sidebar both use.
+            assert_eq!(names(&folders), ["2", "10"], "{sort:?} folder order");
+            assert_eq!(names(&files), ["a.jpg"], "{sort:?} files");
+            let shown = shown_entries(true, folders.clone(), files.clone());
+            assert_eq!(
+                names(&shown),
+                ["2", "10", "a.jpg"],
+                "{sort:?} folders lead the grid"
+            );
+        }
+    }
+
+    #[test]
+    fn list_folder_entry_has_kind_size_and_mtime() {
+        let tmp = TempDir::new("folder-meta");
+        let album = tmp.dir("album");
+        fs::write(album.join("a.jpg"), vec![0u8; 3]).expect("write");
+        set_dir_mtime(&album, 1_600_000_100);
+
+        let (folders, _) = list_full(tmp.path(), Sort::NameAsc).expect("list_full");
+        let e = one(&folders, "album");
+        assert_eq!(e.kind, Kind::Folder);
+        assert_eq!(e.size, 0, "a folder has no size of its own");
+        assert_eq!(e.mtime, 1_600_000_100, "the folder's own mtime");
+        assert_eq!(e.taken, e.mtime, "folders do not take dates from names");
+        assert_eq!(e.path, Arc::from(album.as_path()));
+    }
+
+    #[test]
+    fn list_folder_named_like_a_photo_is_still_a_folder() {
+        let tmp = TempDir::new("folder-photo-name");
+        tmp.dir("photo.jpg");
+        tmp.file("photo.png", 2);
+
+        let (folders, files) = list_full(tmp.path(), Sort::NameAsc).expect("list_full");
+        assert_eq!(names(&folders), ["photo.jpg"]);
+        assert_eq!(one(&folders, "photo.jpg").kind, Kind::Folder);
+        assert_eq!(names(&files), ["photo.png"]);
+    }
+
+    #[test]
+    fn list_folder_paths_match_the_full_listing() {
+        let tmp = TempDir::new("folder-paths");
+        let alpha = tmp.dir("Alpha");
+        let beta = tmp.dir("beta");
+        tmp.file("1.jpg", 1);
+
+        for sort in [Sort::NameAsc, Sort::DateDesc] {
+            let (folders, files) = list_full(tmp.path(), sort).expect("list_full");
+            let (paths, listed) = list(tmp.path(), sort).expect("list");
+            let want: Vec<PathBuf> = folders.iter().map(|e| e.path.to_path_buf()).collect();
+            assert_eq!(paths, want, "{sort:?} subfolder paths");
+            assert_eq!(names(&listed), names(&files), "{sort:?} files");
+            assert_eq!(paths.len(), 2);
+            assert!(paths.contains(&alpha) && paths.contains(&beta));
+        }
     }
 
     #[test]

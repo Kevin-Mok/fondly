@@ -4,6 +4,7 @@ use crate::types::{Action, Entry, Screen, Slot, SlotKey, Sort, Want};
 use crate::zoom::{DEFAULT_CELL, MIN_CELL, View, actual_size, step, want_for, zoom_at};
 use rune::{TrashError, Tx};
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,6 +40,8 @@ pub struct State {
     pub entries: Vec<Entry>,
     pub bookmarks: Vec<(String, PathBuf)>,
     pub sort: Sort,
+    /// Whether folder tiles lead the grid.
+    pub show_folders: bool,
     pub selected: usize,
     pub screen: Screen,
     /// Grid cell side, in points.
@@ -78,6 +81,7 @@ impl State {
             entries: Vec::new(),
             bookmarks: Vec::new(),
             sort: Sort::DateDesc,
+            show_folders: true,
             selected: 0,
             screen: Screen::Grid,
             cell: DEFAULT_CELL,
@@ -257,7 +261,9 @@ impl State {
             Action::FullScreen => tx.toggle_full_screen(),
             Action::Sidebar => self.sidebar = !self.sidebar,
             Action::AskDelete => {
-                if let Some(e) = self.entries.get(self.selected) {
+                if let Some(e) = self.entries.get(self.selected)
+                    && e.kind != crate::types::Kind::Folder
+                {
                     self.confirm_delete = Some(e.path.clone());
                 }
             }
@@ -265,6 +271,10 @@ impl State {
             Action::CancelDelete => self.confirm_delete = None,
             Action::SetSort(sort) => self.set_sort(sort),
             Action::Rescan => self.rescan(),
+            Action::ToggleFolders => {
+                self.show_folders = !self.show_folders;
+                self.relist(self.sort);
+            }
         }
     }
 
@@ -386,20 +396,38 @@ impl State {
     fn move_by(&mut self, by: i32, tx: &mut Tx) {
         let before = self.selected;
         let last = self.entries.len().saturating_sub(1);
+        let floor = self.floor();
         let next = if by >= 0 {
             self.selected.saturating_add(by as usize).min(last)
         } else {
             self.selected.saturating_sub(by.unsigned_abs() as usize)
         };
-        self.selected = next.min(last);
+        self.selected = next.min(last).max(floor);
         self.after_navigation(before, tx);
     }
 
     fn select(&mut self, index: usize, tx: &mut Tx) {
         let before = self.selected;
         let last = self.entries.len().saturating_sub(1);
-        self.selected = index.min(last);
+        self.selected = index.min(last).max(self.floor());
         self.after_navigation(before, tx);
+    }
+
+    /// The index of the first entry that is not a folder, or 0.
+    fn first_file(&self) -> usize {
+        self.entries
+            .iter()
+            .position(|e| e.kind != crate::types::Kind::Folder)
+            .unwrap_or(0)
+    }
+
+    /// The lowest index selection may take: the first file in the viewer, otherwise 0.
+    fn floor(&self) -> usize {
+        if self.screen == Screen::Viewer {
+            self.first_file()
+        } else {
+            0
+        }
     }
 
     fn after_navigation(&mut self, before: usize, tx: &mut Tx) {
@@ -445,7 +473,9 @@ impl State {
         let Some(e) = self.entries.get(self.selected) else {
             return;
         };
-        match e.kind {
+        let kind = e.kind;
+        let path = e.path.clone();
+        match kind {
             crate::types::Kind::Image => {
                 self.screen = Screen::Viewer;
                 self.actual_pending = false;
@@ -453,13 +483,11 @@ impl State {
                 self.request();
             }
             crate::types::Kind::Video => {
-                let path = e.path.clone();
                 if let Err(error) = tx.open_path(path.as_ref()) {
                     self.error = Some(format!("couldn't open {}: {error}", path.display()));
                 }
             }
-            // `folder-listing` opens it
-            crate::types::Kind::Folder => {}
+            crate::types::Kind::Folder => self.go(path.to_path_buf()),
         }
     }
 
@@ -477,7 +505,7 @@ impl State {
     }
 
     fn go(&mut self, dir: PathBuf) {
-        match crate::fsmodel::list(&dir, self.sort) {
+        match self.list(&dir, self.sort) {
             Ok((subdirs, entries)) => {
                 self.dir = dir;
                 self.subdirs = subdirs;
@@ -505,10 +533,18 @@ impl State {
         if sort == self.sort {
             return;
         }
+        if self.relist(sort) {
+            self.sort = sort;
+        }
+    }
+
+    /// Lists `self.dir` again with `sort`, keeping the selection by path and asking the loader.
+    ///
+    /// Returns true when the listing worked.
+    fn relist(&mut self, sort: Sort) -> bool {
         let selected = self.entries.get(self.selected).map(|e| e.path.clone());
-        match crate::fsmodel::list(&self.dir, sort) {
+        match self.list(&self.dir, sort) {
             Ok((subdirs, entries)) => {
-                self.sort = sort;
                 self.subdirs = subdirs;
                 self.entries = entries;
                 self.selected = selected
@@ -516,11 +552,23 @@ impl State {
                     .unwrap_or(self.selected)
                     .min(self.entries.len().saturating_sub(1));
                 self.request();
+                true
             }
             Err(error) => {
                 self.error = Some(format!("{}: {error}", self.dir.display()));
+                false
             }
         }
+    }
+
+    /// Lists `dir` for the grid: the folder paths for `subdirs` and what `show_folders` shows.
+    fn list(&self, dir: &Path, sort: Sort) -> io::Result<(Vec<PathBuf>, Vec<Entry>)> {
+        let (folders, files) = crate::fsmodel::list_full(dir, sort)?;
+        let subdirs = folders.iter().map(|e| e.path.to_path_buf()).collect();
+        Ok((
+            subdirs,
+            crate::fsmodel::shown_entries(self.show_folders, folders, files),
+        ))
     }
 
     fn rescan(&mut self) {
@@ -530,7 +578,7 @@ impl State {
             .iter()
             .map(|e| (e.path.clone(), e.mtime))
             .collect();
-        match crate::fsmodel::list(&self.dir, self.sort) {
+        match self.list(&self.dir, self.sort) {
             Ok((subdirs, entries)) => {
                 self.subdirs = subdirs;
                 self.entries = entries;
@@ -1110,23 +1158,143 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_kind_opens_nothing_yet() {
+    fn list_folder_open_enters_the_folder() {
         let tmp = TempDir::new("open-folder");
-        let folder = tmp.dir("album");
+        let album = tmp.dir("album");
+        fs::write(album.join("a.jpg"), vec![0u8; 3]).expect("write");
         let mut s = State::new(tmp.path().to_path_buf());
-        s.entries = vec![Entry {
-            path: Arc::from(folder.as_path()),
-            name: Arc::from("album"),
-            kind: Kind::Folder,
-            mtime: 1_700_000_100,
-            taken: 1_700_000_100,
-            size: 0,
-        }];
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        assert_eq!(names(&s), ["album"], "{:?}", names(&s));
+        assert_eq!(s.entries[0].kind, Kind::Folder);
         s.selected = 0;
         let mut tx = Tx::default();
         s.apply(Action::Open, &mut tx);
-        assert_eq!(s.screen, Screen::Grid);
-        assert_eq!(s.dir, tmp.path());
+        assert_eq!(s.dir, album);
+        assert_eq!(s.screen, Screen::Grid, "a folder opens into the grid");
+        assert_eq!(names(&s), ["a.jpg"]);
+    }
+
+    #[test]
+    fn list_folder_toggle_hides_folders_and_keeps_the_selection() {
+        let tmp = TempDir::new("toggle-off");
+        let album = tmp.dir("album");
+        tmp.file("a.jpg", 1_700_000_100);
+        tmp.file("b.jpg", 1_700_000_101);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        assert_eq!(names(&s), ["album", "a.jpg", "b.jpg"]);
+        assert!(s.show_folders);
+        s.selected = 2;
+        let b = path_named(&s, "b.jpg");
+        let mut tx = Tx::default();
+        s.apply(Action::ToggleFolders, &mut tx);
+        assert!(!s.show_folders);
+        assert_eq!(names(&s), ["a.jpg", "b.jpg"]);
+        assert_eq!(s.entries[s.selected].path, b, "selection kept by path");
+        assert_eq!(s.subdirs, [album], "the sidebar still lists the folder");
+    }
+
+    #[test]
+    fn list_folder_toggle_back_restores_them() {
+        let tmp = TempDir::new("toggle-on");
+        tmp.dir("album");
+        tmp.file("a.jpg", 1_700_000_100);
+        tmp.file("b.jpg", 1_700_000_101);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        s.selected = 1;
+        let a = path_named(&s, "a.jpg");
+        let mut tx = Tx::default();
+        s.apply(Action::ToggleFolders, &mut tx);
+        s.apply(Action::ToggleFolders, &mut tx);
+        assert!(s.show_folders);
+        assert_eq!(names(&s), ["album", "a.jpg", "b.jpg"]);
+        assert_eq!(s.entries[s.selected].path, a, "selection kept by path");
+        assert_eq!(s.entries[0].kind, Kind::Folder);
+    }
+
+    #[test]
+    fn list_folder_viewer_never_lands_on_a_folder() {
+        let tmp = TempDir::new("viewer-folder");
+        let album = tmp.dir("album");
+        fs::write(album.join("inside.jpg"), vec![0u8; 3]).expect("write");
+        tmp.file("a.jpg", 1_700_000_100);
+        tmp.file("b.jpg", 1_700_000_101);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        assert_eq!(names(&s), ["album", "a.jpg", "b.jpg"]);
+        s.selected = 1;
+        let mut tx = Tx::default();
+        s.apply(Action::Open, &mut tx);
+        assert_eq!(s.screen, Screen::Viewer);
+        s.apply(Action::Move(-1), &mut tx);
+        assert_eq!(s.selected, 1, "Move(-1) stops at the first file");
+        s.apply(Action::Move(-100), &mut tx);
+        assert_eq!(s.selected, 1, "Move(-100) stops at the first file");
+        s.apply(Action::First, &mut tx);
+        assert_eq!(s.selected, 1, "First goes to the first file in the viewer");
+        assert_eq!(s.entries[s.selected].kind, Kind::Image);
+    }
+
+    #[test]
+    fn list_folder_delete_ignores_a_folder() {
+        let tmp = TempDir::new("delete-folder");
+        let album = tmp.dir("album");
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        assert_eq!(names(&s), ["album"]);
+        s.selected = 0;
+        let mut tx = Tx::default();
+        s.apply(Action::AskDelete, &mut tx);
+        assert!(s.confirm_delete.is_none(), "a folder is never trashed");
+        s.apply(Action::ConfirmDelete, &mut tx);
+        assert!(tx.cold().is_none(), "no trash request");
+        assert!(album.is_dir(), "the folder is still there");
+    }
+
+    #[test]
+    fn list_folder_rescan_keeps_folders_first() {
+        let tmp = TempDir::new("rescan-folders");
+        tmp.dir("album");
+        tmp.file("a.jpg", 1_700_000_100);
+        tmp.file("b.jpg", 1_700_000_101);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        assert_eq!(names(&s), ["album", "a.jpg", "b.jpg"]);
+        fs::remove_file(tmp.path().join("a.jpg")).expect("remove");
+        let mut tx = Tx::default();
+        s.apply(Action::Rescan, &mut tx);
+        assert_eq!(names(&s), ["album", "b.jpg"]);
+        assert_eq!(s.entries[0].kind, Kind::Folder);
+        assert_eq!(s.entries[s.selected].path, path_named(&s, "album"));
+    }
+
+    #[test]
+    fn list_folder_sort_keeps_folders_first() {
+        let tmp = TempDir::new("sort-folders");
+        tmp.dir("album");
+        tmp.file("a_20230101_000000.jpg", 1_700_000_100);
+        tmp.file("b_20240101_000000.jpg", 1_700_000_101);
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        assert_eq!(
+            names(&s),
+            ["album", "a_20230101_000000.jpg", "b_20240101_000000.jpg"]
+        );
+        let mut tx = Tx::default();
+        s.apply(Action::SetSort(Sort::DateDesc), &mut tx);
+        assert_eq!(
+            names(&s),
+            ["album", "b_20240101_000000.jpg", "a_20230101_000000.jpg"]
+        );
+        assert_eq!(s.entries[0].kind, Kind::Folder);
     }
 
     #[test]
