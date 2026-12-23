@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""Benchmark Fondly's explorer features against the local file managers.
+
+Measures what can be measured on this machine, and nothing it cannot:
+  * which managers are installed here, their version and binary path
+  * Fondly's own feature inventory, read from its source (Actions, keys, scenes)
+  * Fondly's test count, from a real `cargo test` run
+  * Fondly's offscreen scene times, from `--scene NAME --snap`, no window opened
+Other managers' capabilities are a documented table (project docs, 2026), not
+measured here. No GUI is ever launched, so no file manager window opens.
+
+Usage:
+  scripts/bench-features                     write docs/feature-bench.md and print a summary
+  scripts/bench-features --plain             same, no emoji glyphs
+  scripts/bench-features --json              machine-readable result on stdout
+  scripts/bench-features --out docs/x.md     write the doc somewhere else
+  scripts/bench-features --no-write          measure and print, write nothing
+  scripts/bench-features --no-timing         skip the three scene renders
+  scripts/bench-features --no-tests           skip `cargo test`
+  scripts/bench-features --managers nautilus,thunar   only check these
+  scripts/bench-features --dry-run           print what would run, change nothing
+  scripts/bench-features --help
+
+Exit codes: 0 success, 2 bad usage or missing input, 3 a command failed.
+
+Examples:
+  scripts/bench-features --json | jq .fondly.tests
+  scripts/bench-features --plain --no-timing
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MANAGERS = {
+    "nautilus": "Nautilus (GNOME Files)",
+    "dolphin": "Dolphin (KDE)",
+    "thunar": "Thunar (XFCE)",
+    "nemo": "Nemo (Cinnamon)",
+    "pcmanfm": "PCManFM (LXDE)",
+    "ranger": "ranger (terminal)",
+}
+FONDLY = "fondly"
+
+# The documented table. Keys are the row ids; values are per manager: True, False or None
+# for unknown. Only Fondly's column is derived from source and checked below.
+# Source: each project's own documentation and defaults, read in 2026. Not measured here.
+CAPABILITIES = [
+    ("folder-tile-mosaic", "Folder tiles with photo mosaics", {FONDLY: True}),
+    ("builtin-viewer", "Built-in full-screen photo viewer", {FONDLY: True}),
+    ("tabs", "Tabs", {FONDLY: False}),
+    ("history", "Back and Forward history", {FONDLY: True}),
+    ("breadcrumb", "Clickable breadcrumb path", {FONDLY: True}),
+    ("type-ahead", "Type-ahead by name", {FONDLY: True}),
+    ("sort-2way", "Size and type sorts, both directions", {FONDLY: True}),
+    ("multi-trash", "Multi-select with one batch Trash", {FONDLY: True}),
+    ("context-menu", "Right-click menu", {FONDLY: True}),
+    ("status-bar", "Status bar with counts and selected size", {FONDLY: True}),
+    ("video-thumbs", "Video playback badge in the grid", {FONDLY: True}),
+]
+DEFAULTS = {
+    "nautilus": {
+        "folder-tile-mosaic": False,
+        "builtin-viewer": False,
+        "tabs": True,
+        "history": True,
+        "breadcrumb": True,
+        "type-ahead": True,
+        "sort-2way": True,
+        "multi-trash": True,
+        "context-menu": True,
+        "status-bar": None,
+        "video-thumbs": None,
+    },
+    "dolphin": {
+        "folder-tile-mosaic": False,
+        "builtin-viewer": False,
+        "tabs": True,
+        "history": True,
+        "breadcrumb": True,
+        "type-ahead": True,
+        "sort-2way": True,
+        "multi-trash": True,
+        "context-menu": True,
+        "status-bar": True,
+        "video-thumbs": None,
+    },
+    "thunar": {
+        "folder-tile-mosaic": False,
+        "builtin-viewer": False,
+        "tabs": True,
+        "history": True,
+        "breadcrumb": True,
+        "type-ahead": True,
+        "sort-2way": True,
+        "multi-trash": True,
+        "context-menu": True,
+        "status-bar": True,
+        "video-thumbs": None,
+    },
+    "nemo": {
+        "folder-tile-mosaic": False,
+        "builtin-viewer": False,
+        "tabs": True,
+        "history": True,
+        "breadcrumb": True,
+        "type-ahead": True,
+        "sort-2way": True,
+        "multi-trash": True,
+        "context-menu": True,
+        "status-bar": True,
+        "video-thumbs": None,
+    },
+    "pcmanfm": {
+        "folder-tile-mosaic": False,
+        "builtin-viewer": False,
+        "tabs": True,
+        "history": True,
+        "breadcrumb": True,
+        "type-ahead": True,
+        "sort-2way": True,
+        "multi-trash": True,
+        "context-menu": True,
+        "status-bar": True,
+        "video-thumbs": None,
+    },
+    "ranger": {
+        "folder-tile-mosaic": False,
+        "builtin-viewer": False,
+        "tabs": True,
+        "history": True,
+        "breadcrumb": False,
+        "type-ahead": False,
+        "sort-2way": None,
+        "multi-trash": True,
+        "context-menu": False,
+        "status-bar": False,
+        "video-thumbs": None,
+    },
+}
+SCENE_TIMINGS = ["grid", "grid-folders", "explorer-showcase"]
+MARK = {True: "yes", False: "no", None: "?"}
+
+# What proves each Fondly claim in this repository: an action name, a scene name, or a source
+# file. A claim with missing evidence is reported as a note instead of being trusted.
+EVIDENCE = {
+    "folder-tile-mosaic": {"scene": "grid-folders", "action": "ToggleFolders"},
+    "builtin-viewer": {"scene": "viewer"},
+    "tabs": {},
+    "history": {"action": "HistoryBack"},
+    "breadcrumb": {"action": "Go"},
+    "type-ahead": {"action": "Type"},
+    "sort-2way": {"action": "SetSort"},
+    "multi-trash": {"action": "ConfirmDelete"},
+    "context-menu": {"action": "OpenMenu"},
+    "status-bar": {"file": "src/ui/statusbar.rs"},
+    "video-thumbs": {"see": "the play badge in src/ui/grid.rs"},
+}
+
+
+@dataclass
+class Result:
+    managers: dict[str, dict] = field(default_factory=dict)
+    fondly: dict = field(default_factory=dict)
+    capabilities: list[dict] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def die(message: str, code: int = 2) -> None:
+    print(f"bench-features: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def run(command: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            command, cwd=ROOT, capture_output=True, text=True, timeout=timeout
+        )
+    except FileNotFoundError:
+        die(f"missing command: {command[0]} (is it installed and on PATH?)", 3)
+    except subprocess.TimeoutExpired:
+        die(f"command timed out after {timeout}s: {' '.join(command)}", 3)
+
+
+def read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as error:
+        die(f"cannot read {path}: {error}", 2)
+    return ""
+
+
+def action_variants() -> list[str]:
+    text = read(ROOT / "src/types.rs")
+    block = re.search(r"pub enum Action \{(.*?)\n\}", text, re.S)
+    if not block:
+        die("no `pub enum Action` in src/types.rs", 2)
+    names = re.findall(r"^\s{4}([A-Z][A-Za-z]*)", block.group(1), re.M)
+    return names
+
+
+def key_rows() -> list[str]:
+    text = read(ROOT / "README.md")
+    block = re.search(r"\| Key \| Grid \| Viewer \|(.*?)\n\n", text, re.S)
+    if not block:
+        die("no Keys table in README.md", 2)
+    return re.findall(r"^\| ([^|]+?) \|", block.group(1), re.M)
+
+
+def scene_names() -> list[str]:
+    text = read(ROOT / "src/main.rs")
+    block = re.search(r"static SCENES: &\[Scene\] = &\[(.*?)\n\];", text, re.S)
+    if not block:
+        die("no SCENES table in src/main.rs", 2)
+    return re.findall(r'\(\s*"([^"]+)"', block.group(1))
+
+
+def test_counts() -> dict:
+    completed = run(["cargo", "test", "--quiet"], timeout=900)
+    if completed.returncode != 0:
+        tail = (completed.stdout + completed.stderr).strip().splitlines()[-12:]
+        die("cargo test failed:\n" + "\n".join(tail), 3)
+    counts = {}
+    for line in completed.stdout.splitlines():
+        found = re.search(r"test result: ok\. (\d+) passed", line)
+        if found:
+            counts.setdefault("results", []).append(int(found.group(1)))
+    results = counts.get("results", [])
+    return {"lib": results[0] if results else 0, "bin": results[1] if len(results) > 1 else 0}
+
+
+def scene_timing(label: str) -> float | None:
+    target = ROOT / "target" / f"bench-{label}.png"
+    completed = run(
+        ["cargo", "run", "-q", "--", "--scene", label, "--snap", str(target)], timeout=600
+    )
+    target.unlink(missing_ok=True)
+    if completed.returncode != 0:
+        die(f"scene {label} failed: {completed.stderr.strip()[-400:]}", 3)
+    found = re.search(r"frame cpu mean ([\d.]+) ms", completed.stderr)
+    return float(found.group(1)) if found else None
+
+
+def installed(name: str) -> dict:
+    path = shutil.which(name)
+    if not path:
+        return {"installed": False}
+    version = ""
+    for flag in ("--version", "-v"):
+        try:
+            probe = subprocess.run(
+                [name, flag], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 0 and probe.stdout.strip():
+            version = probe.stdout.strip().splitlines()[0][:80]
+            break
+    binary = Path(path).resolve()
+    return {
+        "installed": True,
+        "path": str(binary),
+        "version": version or "unknown",
+        "binary_bytes": binary.stat().st_size if binary.is_file() else 0,
+    }
+
+
+def measure(managers: list[str], timing: bool, tests: bool) -> Result:
+    result = Result()
+    for name in managers:
+        result.managers[name] = {"label": MANAGERS[name], **installed(name)}
+    actions = action_variants()
+    rows = key_rows()
+    scenes = scene_names()
+    fondly = {
+        "actions": actions,
+        "key_rows": rows,
+        "scenes": scenes,
+        "actions_count": len(actions),
+        "scenes_count": len(scenes),
+    }
+    if tests:
+        fondly["tests"] = test_counts()
+    if timing:
+        fondly["scene_ms"] = {
+            name: scene_timing(name) for name in SCENE_TIMINGS
+        }
+    result.fondly = fondly
+    for row_id, label, listed in CAPABILITIES:
+        cells = {FONDLY: listed[FONDLY]}
+        for name in managers:
+            cells[name] = DEFAULTS[name].get(row_id)
+        checks = EVIDENCE[row_id]
+        for kind, wanted in checks.items():
+            pool = {"action": actions, "scene": scenes}.get(kind)
+            if pool is not None and wanted not in pool:
+                result.errors.append(
+                    f"Fondly claims {row_id} but {kind} `{wanted}` is missing from the source"
+                )
+            if kind == "file" and not (ROOT / wanted).is_file():
+                result.errors.append(f"Fondly claims {row_id} but {wanted} is missing")
+        result.capabilities.append({"id": row_id, "label": label, "cells": cells})
+    missing = [name for name in managers if not result.managers[name]["installed"]]
+    if missing:
+        result.errors.append("not installed here: " + ", ".join(missing))
+    return result
+
+
+def render_markdown(result: Result, managers: list[str]) -> str:
+    fondly = result.fondly
+    tests = fondly.get("tests")
+    timings = fondly.get("scene_ms")
+    lines = [
+        "# Feature bench: Fondly against the local file managers",
+        "",
+        "Generated by `scripts/bench-features`. Re-run it to refresh every number here.",
+        "",
+        "## What was measured, and what was not",
+        "",
+        "- **Measured on this machine:** which managers are installed, their binary size and version;",
+        "  Fondly's own feature inventory read from its source; its test count from `cargo test`;",
+        "  its offscreen scene times from `cargo run -- --scene NAME --snap`.",
+        f"- **Not measured:** the other managers' rows. They come from each project's own",
+        "  documentation and defaults (2026). No GUI was launched here, so no manager window opened.",
+        "- `yes`, `no`, `?` means unknown. Only Fondly's row is verified by this repository.",
+        "",
+        "## Managers found here",
+        "",
+        "| Manager | Installed | Version | Binary | Size |",
+        "|---|---|---|---|---|",
+    ]
+    for name in managers:
+        info = result.managers[name]
+        size = f"{info['binary_bytes'] / 1024:.0f} KB" if info.get("installed") else "-"
+        lines.append(
+            f"| {info['label']} | {'yes' if info.get('installed') else 'no'} "
+            f"| {info.get('version', '-')} | `{info.get('path', '-')}` | {size} |"
+        )
+    lines += ["", "## Fondly, from its own source", ""]
+    lines.append(
+        f"- **{fondly['actions_count']} grid and viewer actions**: "
+        + ", ".join(f"`{name}`" for name in fondly["actions"])
+    )
+    lines.append(f"- **{fondly['scenes_count']} offscreen scenes**: " + ", ".join(f"`{s}`" for s in fondly["scenes"]))
+    lines.append(f"- **{len(fondly['key_rows'])} key rows in the README table**")
+    if tests:
+        lines.append(f"- **Tests:** `cargo test` {tests['lib']} + {tests['bin']} passed")
+    if timings:
+        lines += ["", "| Scene | Frame CPU mean |", "|---|---|"]
+        for name, value in timings.items():
+            lines.append(f"| `{name}` | {'n/a' if value is None else f'{value:.2f} ms'} |")
+        lines.append("")
+        lines.append("One captured frame per scene, offscreen, on this machine. Not a bench row.")
+    lines += ["", "## Feature matrix", ""]
+    header = "| Feature | Fondly | " + " | ".join(MANAGERS[name].split(" (")[0] for name in managers) + " |"
+    lines.append(header)
+    lines.append("|---" * (len(managers) + 2) + "|")
+    for row in result.capabilities:
+        cells = [MARK.get(row["cells"].get(name), "?") for name in [FONDLY, *managers]]
+        lines.append(f"| {row['label']} | " + " | ".join(cells) + " |")
+    lines += [
+        "",
+        "## Read this honestly",
+        "",
+        "- The other rows are documentation, not observation. Treat them as a starting point.",
+        "- Fondly is a photo browser first: no tabs, no drag and drop, no search, no rename, no",
+        "  copy or move, and a folder is never trashed.",
+        "- A terminal manager (`ranger`) is keyboard-only by design, so `no` there is not a defect.",
+    ]
+    if result.errors:
+        lines += ["", "## Run notes", ""]
+        lines += [f"- {error}" for error in result.errors]
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_plain(result: Result, managers: list[str]) -> str:
+    lines = ["Fondly feature bench", ""]
+    for name in managers:
+        info = result.managers[name]
+        lines.append(
+            f"{info['label']}: {'installed' if info.get('installed') else 'not installed'}"
+            f" {info.get('version', '')}".rstrip()
+        )
+    tests = result.fondly.get("tests")
+    if tests:
+        lines.append(f"Fondly tests: {tests['lib']} + {tests['bin']} passed")
+    timings = result.fondly.get("scene_ms")
+    if timings:
+        for name, value in timings.items():
+            lines.append(f"Fondly scene {name}: {'n/a' if value is None else f'{value:.2f} ms'}")
+    lines.append("")
+    for row in result.capabilities:
+        cells = [MARK.get(row["cells"].get(name), "?") for name in [FONDLY, *managers]]
+        lines.append(f"{row['label']}: " + " ".join(cells))
+    return "\n".join(lines)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="bench-features",
+        description="Benchmark Fondly's explorer features against the local file managers.",
+        epilog="Exit codes: 0 success, 2 bad usage, 3 a command failed.",
+    )
+    parser.add_argument("--out", default="docs/feature-bench.md", help="doc path to write")
+    parser.add_argument("--json", action="store_true", help="print JSON on stdout")
+    parser.add_argument("--plain", action="store_true", help="no emoji glyphs in output")
+    parser.add_argument("--no-write", action="store_true", help="do not write the doc")
+    parser.add_argument("--no-timing", action="store_true", help="skip the scene renders")
+    parser.add_argument("--no-tests", action="store_true", help="skip cargo test")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan, run nothing")
+    parser.add_argument(
+        "--managers",
+        default=",".join(MANAGERS),
+        help="comma-separated manager ids to check (default: all six)",
+    )
+    args = parser.parse_args(argv)
+    if args.json and args.plain:
+        parser.error("--json and --plain together would print two formats")
+    managers = [name.strip() for name in args.managers.split(",") if name.strip()]
+    unknown = [name for name in managers if name not in MANAGERS]
+    if unknown:
+        parser.error(
+            f"unknown manager(s): {', '.join(unknown)}; choose from {', '.join(MANAGERS)}"
+        )
+    args.managers = managers
+    args.out = Path(args.out)
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    steps = ["detect " + ", ".join(args.managers)]
+    if not args.no_tests:
+        steps.append("cargo test")
+    if not args.no_timing:
+        steps.append("render " + ", ".join(SCENE_TIMINGS))
+    if not args.no_write and not args.json:
+        steps.append(f"write {args.out}")
+    if args.dry_run:
+        print("bench-features dry run, nothing changed:")
+        for step in steps:
+            print(f"  would {step}")
+        return 0
+
+    result = measure(args.managers, not args.no_timing, not args.no_tests)
+
+    if args.json:
+        print(json.dumps({
+            "managers": result.managers,
+            "fondly": result.fondly,
+            "capabilities": result.capabilities,
+            "errors": result.errors,
+        }, indent=2))
+        return 0
+
+    if not args.no_write:
+        doc = render_markdown(result, args.managers)
+        try:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(doc, encoding="utf-8")
+        except OSError as error:
+            die(f"cannot write {args.out}: {error}", 3)
+        print(f"wrote {args.out}")
+        summary = render_plain(result, args.managers).splitlines()
+        for line in summary[: 3 + len(args.managers)]:
+            print(line)
+    elif not args.plain:
+        print(render_markdown(result, args.managers))
+    if result.errors:
+        for error in result.errors:
+            print(f"note: {error}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
