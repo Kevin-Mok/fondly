@@ -12,15 +12,21 @@ const VIDEO_EXT: &[&str] = &["mp4", "mov", "mkv", "webm", "m4v"];
 
 /// Subfolders and media files directly inside `dir`.
 pub fn list(dir: &Path, sort: Sort) -> io::Result<(Vec<PathBuf>, Vec<Entry>)> {
-    let (folders, entries) = list_full(dir, sort)?;
+    let (folders, mut entries) = list_full(dir, sort)?;
+    entries.retain(|e| e.kind != Kind::Other);
     let paths = folders.iter().map(|e| e.path.to_path_buf()).collect();
     Ok((paths, entries))
 }
 
-/// Folders and media files directly inside `dir`, as entries. Folders come first in natural
+/// Every file and folder directly inside `dir`, as entries. Folders come first in natural
 /// name order. A folder entry has `Kind::Folder`, `size` 0, and the folder's own mtime in both
-/// `mtime` and `taken`.
+/// `mtime` and `taken`. A file that is neither a photo nor a video has `Kind::Other`.
 pub fn list_full(dir: &Path, sort: Sort) -> io::Result<(Vec<Entry>, Vec<Entry>)> {
+    list_with(dir, sort, false)
+}
+
+/// `list_full`, with names that start with a dot when `hidden` is true.
+pub fn list_with(dir: &Path, sort: Sort, hidden: bool) -> io::Result<(Vec<Entry>, Vec<Entry>)> {
     let mut folders = Vec::new();
     let mut entries = Vec::new();
 
@@ -28,7 +34,7 @@ pub fn list_full(dir: &Path, sort: Sort) -> io::Result<(Vec<Entry>, Vec<Entry>)>
         let item = item?;
         let name = item.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') {
+        if !hidden && name.starts_with('.') {
             continue;
         }
         let path = item.path();
@@ -39,6 +45,7 @@ pub fn list_full(dir: &Path, sort: Sort) -> io::Result<(Vec<Entry>, Vec<Entry>)>
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        let created = created_of(&meta);
 
         if meta.is_dir() {
             folders.push(Entry {
@@ -48,24 +55,21 @@ pub fn list_full(dir: &Path, sort: Sort) -> io::Result<(Vec<Entry>, Vec<Entry>)>
                 mtime,
                 taken: mtime,
                 size: 0,
-                created: None,
+                created,
             });
             continue;
         }
         if !meta.is_file() {
             continue;
         }
-        let Some(kind) = kind_of(&name) else {
-            continue;
-        };
         entries.push(Entry {
             path: Arc::from(path.as_path()),
             name: Arc::from(&*name),
-            kind,
+            kind: kind_of(&name).unwrap_or(Kind::Other),
             mtime,
             taken: taken_from_name(&name).unwrap_or(mtime),
             size: meta.len(),
-            created: None,
+            created,
         });
     }
 
@@ -75,11 +79,12 @@ pub fn list_full(dir: &Path, sort: Sort) -> io::Result<(Vec<Entry>, Vec<Entry>)>
     Ok((folders, entries))
 }
 
-/// `list_full`, with names that start with a dot when `hidden` is true.
-pub fn list_with(dir: &Path, sort: Sort, hidden: bool) -> io::Result<(Vec<Entry>, Vec<Entry>)> {
-    // Card `other-kind` moves the listing here.
-    let _ = hidden;
-    list_full(dir, sort)
+/// Seconds since the epoch when the file system records a creation time.
+fn created_of(meta: &fs::Metadata) -> Option<i64> {
+    meta.created()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
 }
 
 /// What a listing shows: the folders when they are shown, then the files.
@@ -590,6 +595,78 @@ mod tests {
         // Kind and extension reverse; the name stays ascending.
         let (_, desc) = list(tmp.path(), Sort::TypeDesc).expect("type desc");
         assert_eq!(names(&desc), ["b.mp4", "a.PNG", "y.png", "z.jpg"]);
+    }
+
+    #[test]
+    fn list_full_shows_every_file_type() {
+        let tmp = TempDir::new("every-type");
+        tmp.file("a.jpg", 1);
+        tmp.file("b.zip", 1);
+        tmp.file("c.md", 1);
+        tmp.file("Makefile", 1);
+        let (folders, entries) = list_full(tmp.path(), Sort::NameAsc).expect("list_full");
+
+        assert!(folders.is_empty());
+        assert_eq!(names(&entries), ["Makefile", "a.jpg", "b.zip", "c.md"]);
+        assert_eq!(one(&entries, "a.jpg").kind, Kind::Image);
+        assert_eq!(one(&entries, "b.zip").kind, Kind::Other);
+        assert_eq!(one(&entries, "c.md").kind, Kind::Other);
+        assert_eq!(one(&entries, "Makefile").kind, Kind::Other);
+    }
+
+    #[test]
+    fn list_stays_media_only() {
+        let tmp = TempDir::new("media-only");
+        tmp.dir("album");
+        tmp.file("a.jpg", 1);
+        tmp.file("b.zip", 1);
+        tmp.file("c.md", 1);
+        tmp.file("Makefile", 1);
+        let (folders, entries) = list(tmp.path(), Sort::NameAsc).expect("list");
+
+        let basenames: Vec<String> = folders
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(basenames, ["album"], "the subfolder still lists");
+        assert_eq!(names(&entries), ["a.jpg"], "only the photo reaches the mosaic list");
+        assert!(entries.iter().all(|e| e.kind != Kind::Other));
+    }
+
+    #[test]
+    fn hidden_files_show_only_when_asked() {
+        let tmp = TempDir::new("hidden");
+        tmp.dir(".config");
+        tmp.file(".env", 1);
+        tmp.file(".secret.jpg", 1);
+        tmp.file("a.jpg", 1);
+
+        let (folders, entries) = list_with(tmp.path(), Sort::NameAsc, false).expect("list_with");
+        assert_eq!(names(&folders), Vec::<&str>::new());
+        assert_eq!(names(&entries), ["a.jpg"]);
+
+        let (folders, entries) = list_with(tmp.path(), Sort::NameAsc, true).expect("hidden list");
+        assert_eq!(names(&folders), [".config"]);
+        assert_eq!(names(&entries), [".env", ".secret.jpg", "a.jpg"]);
+        assert_eq!(one(&entries, ".env").kind, Kind::Other);
+        assert_eq!(one(&entries, ".secret.jpg").kind, Kind::Image);
+    }
+
+    #[test]
+    fn created_date_is_read() {
+        let tmp = TempDir::new("created");
+        tmp.file("a.jpg", 1);
+        let (_, entries) = list_full(tmp.path(), Sort::NameAsc).expect("list_full");
+        let e = one(&entries, "a.jpg");
+        let created = e
+            .created
+            .expect("this file system records a creation date");
+        assert!(created > 0, "created is seconds since the epoch");
+        assert!(
+            (created - e.mtime).abs() <= 2,
+            "created {created} is about mtime {}",
+            e.mtime
+        );
     }
 
     #[test]
