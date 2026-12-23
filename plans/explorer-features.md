@@ -885,7 +885,7 @@ Tick a card only after its done-check passed, its diff was read and the branch w
 - [x] type-ahead `fddce2c`, `6 passed`, full suite 209 + 39
 - [x] sort-options `bb4c671`, `6 passed`, full suite 215 + 39
 - [x] multi-select `3d770e0`, `11 passed`, full suite 226 + 39
-- [ ] context-menu
+- [x] context-menu `a6d7590`, `7 passed`, full suite 233 + 39
 - [ ] status-bar
 - [ ] explorer-docs
 
