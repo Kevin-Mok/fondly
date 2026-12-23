@@ -92,4 +92,6 @@ pub enum Action {
     Rescan,
     /// Show or hide folder tiles, listing the folder again.
     ToggleFolders,
+    /// Select the first name that starts with this text. Grid only.
+    Type(String),
 }

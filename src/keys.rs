@@ -77,6 +77,13 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return false;
             }
         }
+        // Type-ahead takes letters in the grid; Shift only makes them uppercase.
+        Key::Text(text) if s.screen == Screen::Grid => {
+            if ev.mods.alt || ev.mods.ctrl || ev.mods.cmd || ev.mods.logo {
+                return false;
+            }
+            Action::Type(text.clone())
+        }
         _ => return false,
     };
     s.apply(action, tx);
@@ -322,13 +329,13 @@ mod tests {
     }
 
     #[test]
-    fn viewer_only_keys_are_ignored_in_the_grid() {
+    fn viewer_letters_type_in_the_grid_but_never_zoom() {
         let tmp = TempDir::new("viewer-keys");
         tmp.file("a.jpg", 1_700_000_100);
         let mut s = state_at(tmp.path(), &["a.jpg"]);
         for ev in [text("1"), text("r"), shifted_text("R")] {
             let (used, _) = press(&mut s, ev);
-            assert!(!used, "grid keeps these keys free");
+            assert!(used, "type-ahead takes these letters in the grid");
         }
         assert_eq!(s.view, crate::zoom::View::default());
         let mut tx = Tx::default();
@@ -466,10 +473,33 @@ mod tests {
         tmp.file("a.jpg", 1_700_000_100);
         let mut s = state_at(tmp.path(), &["a.jpg"]);
         let before = s.view;
-        let (used, tx) = press(&mut s, text("q"));
+        let (used, tx) = press(&mut s, key(Key::Function(24)));
         assert!(!used);
         assert!(tx.cold().is_none());
         assert_eq!(s.view, before);
+    }
+
+    /// The card's own test, under a `typing` module so `cargo test typing` runs it.
+    mod typing {
+        use super::*;
+
+        #[test]
+        fn typing_reaches_the_grid_only() {
+            let tmp = TempDir::new("typing-keys");
+            tmp.file("apple.jpg", 1_700_000_100);
+            tmp.file("banana.jpg", 1_700_000_101);
+            let mut s = state_at(tmp.path(), &["apple.jpg", "banana.jpg"]);
+            let (used, _) = press(&mut s, text("q"));
+            assert!(used, "the grid types plain letters");
+            assert_eq!(s.typed, "q");
+            let mut tx = Tx::default();
+            s.apply(Action::Open, &mut tx);
+            assert_eq!(s.screen, Screen::Viewer);
+            assert!(s.typed.is_empty(), "opening clears the buffer");
+            let (used, _) = press(&mut s, text("q"));
+            assert!(!used, "the viewer leaves q to the app");
+            assert!(s.typed.is_empty(), "the viewer never types");
+        }
     }
 
     /// The card's own tests, under a `history` module so `cargo test history` runs them all.

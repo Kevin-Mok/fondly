@@ -8,12 +8,34 @@ use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const VIEWER_STEP: f32 = 1.2;
 /// The viewer never zooms past this.
 const VIEWER_MAX: f32 = 32.0;
 /// Most folders the history keeps, oldest dropped first.
 const HISTORY_LEN: usize = 100;
+/// How long typed letters keep counting, from the last one.
+const TYPED_FOR: Duration = Duration::from_secs(1);
+
+/// Actions that end a type-ahead search.
+fn clears_typed(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Select(_)
+            | Action::Move(_)
+            | Action::Row(_)
+            | Action::First
+            | Action::Last
+            | Action::Open
+            | Action::Go(_)
+            | Action::Parent
+            | Action::Back
+            | Action::HistoryBack
+            | Action::HistoryForward
+            | Action::ToggleFolders
+    )
+}
 
 /// `$HOME`, read once per call so tests can pass their own.
 fn home_dir() -> PathBuf {
@@ -47,6 +69,9 @@ pub struct State {
     pub sort: Sort,
     /// Whether folder tiles lead the grid.
     pub show_folders: bool,
+    /// Letters typed so far, and when they stop counting.
+    pub typed: String,
+    pub typed_until: Option<Instant>,
     pub selected: usize,
     pub screen: Screen,
     /// Grid cell side, in points.
@@ -90,6 +115,8 @@ impl State {
             bookmarks: Vec::new(),
             sort: Sort::DateDesc,
             show_folders: true,
+            typed: String::new(),
+            typed_until: None,
             selected: 0,
             screen: Screen::Grid,
             cell: DEFAULT_CELL,
@@ -221,7 +248,12 @@ impl State {
         {
             return;
         }
+        if clears_typed(&action) {
+            self.typed.clear();
+            self.typed_until = None;
+        }
         match action {
+            Action::Type(text) => self.type_text(&text, tx),
             Action::ZoomIn => self.zoom(true, tx),
             Action::ZoomOut => self.zoom(false, tx),
             Action::ZoomReset => {
@@ -285,6 +317,31 @@ impl State {
                 self.show_folders = !self.show_folders;
                 self.relist(self.sort);
             }
+        }
+    }
+
+    /// Appends typed letters and selects the first name that starts with them.
+    ///
+    /// A buffer whose window expired starts a new search. The scan starts at the selected
+    /// entry, wraps to the start, and leaves the selection alone when nothing matches.
+    fn type_text(&mut self, text: &str, tx: &mut Tx) {
+        let now = Instant::now();
+        if self.typed_until.is_none_or(|until| now >= until) {
+            self.typed.clear();
+        }
+        self.typed.push_str(text);
+        self.typed_until = Some(now + TYPED_FOR);
+        let needle = self.typed.to_lowercase();
+        let len = self.entries.len();
+        if len == 0 {
+            return;
+        }
+        let start = self.selected.min(len - 1);
+        let found = (start..len)
+            .chain(0..start)
+            .find(|&i| self.entries[i].name.to_lowercase().starts_with(&needle));
+        if let Some(index) = found {
+            self.select(index, tx);
         }
     }
 
@@ -1743,6 +1800,103 @@ mod tests {
             ["060.jpg", "061.jpg", "062.jpg"],
             "evicted tiles were requested again"
         );
+    }
+
+    /// The card's own tests, under a `typing` module so `cargo test typing` runs them all.
+    mod typing {
+        use super::*;
+        use std::time::Instant;
+
+        fn type_text(s: &mut State, text: &str, tx: &mut Tx) {
+            s.apply(Action::Type(text.to_string()), tx);
+        }
+
+        #[test]
+        fn typing_selects_the_first_name_that_starts_with_it() {
+            let tmp = TempDir::new("typing-first");
+            for (i, name) in ["apple.jpg", "apricot.jpg", "banana.jpg"].iter().enumerate() {
+                tmp.file(name, 1_700_000_100 + i as u64);
+            }
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            let mut tx = Tx::default();
+            load(&mut s, tmp.path());
+            type_text(&mut s, "b", &mut tx);
+            assert_eq!(s.typed, "b");
+            assert!(s.typed_until.is_some());
+            assert_eq!(&*s.entries[s.selected].name, "banana.jpg");
+        }
+
+        #[test]
+        fn typing_more_letters_narrows_the_match() {
+            let tmp = TempDir::new("typing-narrow");
+            for (i, name) in ["alpha.jpg", "beta.jpg", "bravo.jpg"].iter().enumerate() {
+                tmp.file(name, 1_700_000_100 + i as u64);
+            }
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            let mut tx = Tx::default();
+            load(&mut s, tmp.path());
+            type_text(&mut s, "b", &mut tx);
+            assert_eq!(&*s.entries[s.selected].name, "beta.jpg");
+            type_text(&mut s, "r", &mut tx);
+            assert_eq!(s.typed, "br");
+            assert_eq!(&*s.entries[s.selected].name, "bravo.jpg");
+        }
+
+        #[test]
+        fn typing_wraps_back_to_the_start() {
+            let tmp = TempDir::new("typing-wrap");
+            for (i, name) in ["apple.jpg", "apricot.jpg", "banana.jpg"].iter().enumerate() {
+                tmp.file(name, 1_700_000_100 + i as u64);
+            }
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            let mut tx = Tx::default();
+            load(&mut s, tmp.path());
+            s.selected = 2;
+            type_text(&mut s, "a", &mut tx);
+            assert_eq!(s.selected, 0, "the search wrapped to the start");
+            assert_eq!(&*s.entries[s.selected].name, "apple.jpg");
+        }
+
+        #[test]
+        fn typing_after_a_pause_starts_a_new_search() {
+            let tmp = TempDir::new("typing-pause");
+            tmp.file("apple.jpg", 1_700_000_100);
+            tmp.file("banana.jpg", 1_700_000_101);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            let mut tx = Tx::default();
+            load(&mut s, tmp.path());
+            type_text(&mut s, "b", &mut tx);
+            assert_eq!(&*s.entries[s.selected].name, "banana.jpg");
+            s.typed_until = Some(Instant::now() - Duration::from_secs(1));
+            type_text(&mut s, "a", &mut tx);
+            assert_eq!(s.typed, "a", "the expired buffer was dropped");
+            assert_eq!(&*s.entries[s.selected].name, "apple.jpg");
+        }
+
+        #[test]
+        fn typing_is_cleared_by_navigation() {
+            let tmp = TempDir::new("typing-clear");
+            tmp.file("apple.jpg", 1_700_000_100);
+            tmp.file("banana.jpg", 1_700_000_101);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            let mut tx = Tx::default();
+            load(&mut s, tmp.path());
+            type_text(&mut s, "b", &mut tx);
+            assert_eq!(s.typed, "b");
+            s.apply(Action::Move(1), &mut tx);
+            assert!(s.typed.is_empty(), "an arrow clears the buffer");
+            assert_eq!(s.typed_until, None);
+            type_text(&mut s, "a", &mut tx);
+            assert_eq!(s.typed, "a");
+            s.apply(Action::First, &mut tx);
+            assert!(s.typed.is_empty(), "First clears the buffer too");
+            assert_eq!(s.typed_until, None);
+        }
     }
 
     /// The card's own tests, under a `history` module so `cargo test history` runs them all.
