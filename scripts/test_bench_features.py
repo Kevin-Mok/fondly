@@ -52,7 +52,7 @@ class BenchFeatures(unittest.TestCase):
         self.assertIn("would write", done.stdout)
 
     def test_json_parses_and_has_the_three_sections(self):
-        done = run("--json", "--no-tests", "--no-timing")
+        done = run("--json", "--no-tests", "--no-timing", "--no-gui")
         self.assertEqual(done.returncode, 0, done.stderr)
         data = json.loads(done.stdout)
         self.assertIn("managers", data)
@@ -60,13 +60,13 @@ class BenchFeatures(unittest.TestCase):
         self.assertEqual(len(data["capabilities"]), 11)
 
     def test_plain_is_glyph_free(self):
-        done = run("--plain", "--no-tests", "--no-timing", "--no-write")
+        done = run("--plain", "--no-tests", "--no-timing", "--no-gui", "--no-write")
         self.assertEqual(done.returncode, 0, done.stderr)
         found = re.findall(r"[^\x00-\x7f]", done.stdout)
         self.assertEqual(found, [], f"plain output carries glyphs: {found}")
 
     def test_missing_fondly_source_exits_two(self):
-        done = run("--no-tests", "--no-timing", "--no-write", "--managers", "ranger")
+        done = run("--no-tests", "--no-timing", "--no-gui", "--no-write", "--managers", "ranger")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("ranger", done.stdout)
 

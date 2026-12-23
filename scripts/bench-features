@@ -32,14 +32,36 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+BENCH_PHOTOS = Path("/tmp/fondly-bench-photos")
+SCREENSHOT_DIR = "docs/feature-bench"
+GUI_CLASS = {
+    "nautilus": "Nautilus",
+    "thunar": "Thunar",
+    "pcmanfm": "Pcmanfm",
+    "nemo": "Nemo",
+    "dolphin": "dolphin",
+}
+GUI_COPIES = [
+    ("trip/01.jpg", "gradient.jpg"),
+    ("trip/02.jpg", "orientation6.jpg"),
+    ("trip/03.png", "gradient.png"),
+    ("family/01.jpg", "embedded-preview.jpg"),
+    ("gradient.webp", "gradient.webp"),
+    ("heic-named.jpg", "heic-named.jpg"),
+    ("truncated.jpg", "truncated.jpg"),
+    ("one-keyframe.mp4", "one-keyframe.mp4"),
+    ("empty.jpg", "empty.jpg"),
+]
 MANAGERS = {
     "nautilus": "Nautilus (GNOME Files)",
     "dolphin": "Dolphin (KDE)",
@@ -171,6 +193,7 @@ class Result:
     managers: dict[str, dict] = field(default_factory=dict)
     fondly: dict = field(default_factory=dict)
     capabilities: list[dict] = field(default_factory=list)
+    gui: dict = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
 
@@ -273,7 +296,177 @@ def installed(name: str) -> dict:
     }
 
 
-def measure(managers: list[str], timing: bool, tests: bool) -> Result:
+def bench_folder() -> Path:
+    """The same folder every manager opens: two albums and five loose photos, fixture copies."""
+    if BENCH_PHOTOS.exists():
+        shutil.rmtree(BENCH_PHOTOS)
+    for folder in ("trip", "family"):
+        (BENCH_PHOTOS / folder).mkdir(parents=True)
+    for target, source in GUI_COPIES:
+        shutil.copyfile(ROOT / "tests" / "fixtures" / source, BENCH_PHOTOS / target)
+    return BENCH_PHOTOS
+
+
+def window_ids(window_class: str) -> set[int]:
+    done = subprocess.run(
+        ["xdotool", "search", "--onlyvisible", "--class", window_class],
+        capture_output=True, text=True, timeout=15,
+    )
+    return {int(line) for line in done.stdout.split() if line.isdigit()}
+
+
+def window_pid(window: int) -> int | None:
+    done = subprocess.run(
+        ["xdotool", "getwindowpid", str(window)], capture_output=True, text=True, timeout=15
+    )
+    text = done.stdout.strip()
+    return int(text) if text.isdigit() else None
+
+
+def resident_kb(pid: int) -> int | None:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    except OSError:
+        return None
+    return None
+
+
+def bench_home() -> Path:
+    """A throwaway HOME, so no manager reads the real bookmarks or user folders."""
+    home = Path("/tmp/fondly-bench-home")
+    if home.exists():
+        shutil.rmtree(home)
+    for folder in ("Pictures", "Desktop", "Documents", "Downloads", "Videos", "Music"):
+        (home / folder).mkdir(parents=True)
+    (home / ".config").mkdir()
+    return home
+
+
+def bench_env(home: Path) -> dict:
+    env = dict(os.environ)
+    env.update(
+        HOME=str(home),
+        XDG_CONFIG_HOME=str(home / ".config"),
+        XDG_CACHE_HOME=str(home / ".cache"),
+        XDG_DATA_HOME=str(home / ".local/share"),
+        XDG_STATE_HOME=str(home / ".local/state"),
+        GTK_RECENT_FILES_LIMIT="0",
+    )
+    return env
+
+
+def capture(window: int, target: Path) -> bool:
+    """Save the window itself, not the desktop, once it has actually drawn something."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    raw = Path("/tmp") / f"bench-window-{window}.png"
+    deadline = time.monotonic() + 10
+    ready = False
+    while time.monotonic() < deadline:
+        done = subprocess.run(["import", "-window", str(window), str(raw)], capture_output=True)
+        if done.returncode == 0 and raw.exists():
+            spread = subprocess.run(
+                ["convert", str(raw), "-colorspace", "gray", "-format", "%[fx:standard_deviation]", "info:"],
+                capture_output=True, text=True,
+            )
+            try:
+                ready = float(spread.stdout.strip()) > 0.02
+            except ValueError:
+                ready = False
+        if ready:
+            break
+        time.sleep(0.4)
+    if not ready or not raw.exists():
+        raw.unlink(missing_ok=True)
+        return False
+    scaled = subprocess.run(["convert", str(raw), "-resize", "1400x", str(target)], capture_output=True)
+    raw.unlink(missing_ok=True)
+    return scaled.returncode == 0 and target.exists()
+
+
+def close_window(window: int) -> None:
+    subprocess.run(["xdotool", "windowclose", str(window)], capture_output=True, timeout=15)
+
+
+def launch_case(name: str, command: list[str], window_class: str, shots: Path, env: dict) -> dict:
+    """Open `command` on the bench folder, time the first new window, sample RSS, shoot, close."""
+    before = window_ids(window_class)
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+    except OSError as error:
+        return {"error": f"cannot start {command[0]}: {error}"}
+    window = None
+    deadline = started + 45
+    try:
+        while time.monotonic() < deadline:
+            fresh = window_ids(window_class) - before
+            if fresh:
+                window = min(fresh)
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        if window is None:
+            return {"error": f"no {window_class} window appeared within 45 s"}
+        startup_ms = round((time.monotonic() - started) * 1000)
+        time.sleep(3.0)
+        pid = window_pid(window) or proc.pid
+        rss = resident_kb(pid)
+        shot = shots / f"{name}.png"
+        captured = capture(window, shot)
+        return {
+            "startup_ms": startup_ms,
+            "rss_kb": rss,
+            "screenshot": str(shot.relative_to(ROOT)) if captured else None,
+        }
+    finally:
+        if window is not None:
+            close_window(window)
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def gui_cases(managers: list[str], shots: Path, timing: bool) -> dict:
+    if not shutil.which("xdotool") or not shutil.which("import"):
+        die("GUI measurement needs xdotool and ImageMagick's import", 3)
+    if not os.environ.get("DISPLAY"):
+        die("GUI measurement needs DISPLAY", 3)
+    folder = bench_folder()
+    home = bench_home()
+    env = bench_env(home)
+    cases = {}
+    built = None
+    for name in managers:
+        if not shutil.which(name) or name not in GUI_CLASS:
+            continue
+        cases[name] = launch_case(name, [name, str(folder)], GUI_CLASS[name], shots, env)
+    if timing:
+        built = run(["cargo", "build", "--quiet"], timeout=900)
+        if built.returncode != 0:
+            die("cargo build failed:\n" + built.stderr.strip()[-400:], 3)
+    binary = ROOT / "target" / "debug" / "fondly"
+    if built is not None and binary.is_file():
+        cases[FONDLY] = launch_case(
+            FONDLY, [str(binary), str(folder)], "fondly", shots, env
+        )
+        cases[FONDLY]["build"] = "debug, cargo build"
+    return cases
+
+
+def measure(managers: list[str], timing: bool, tests: bool, gui: bool) -> Result:
     result = Result()
     for name in managers:
         result.managers[name] = {"label": MANAGERS[name], **installed(name)}
@@ -311,6 +504,12 @@ def measure(managers: list[str], timing: bool, tests: bool) -> Result:
     missing = [name for name in managers if not result.managers[name]["installed"]]
     if missing:
         result.errors.append("not installed here: " + ", ".join(missing))
+    if gui:
+        shots = ROOT / SCREENSHOT_DIR
+        result.gui = gui_cases(managers, shots, timing)
+        for name, case in result.gui.items():
+            if case.get("error"):
+                result.errors.append(f"{name}: {case['error']}")
     return result
 
 
@@ -359,6 +558,36 @@ def render_markdown(result: Result, managers: list[str]) -> str:
             lines.append(f"| `{name}` | {'n/a' if value is None else f'{value:.2f} ms'} |")
         lines.append("")
         lines.append("One captured frame per scene, offscreen, on this machine. Not a bench row.")
+    if result.gui:
+        lines += [
+            "",
+            "## In a real window",
+            "",
+            f"Each one opened `/tmp/fondly-bench-photos` (two albums, five loose photos, fixture copies)",
+            "in a real window on this machine, with a throwaway `HOME=/tmp/fondly-bench-home`, so no",
+            "manager read a real bookmark. Startup is process start to the first visible window.",
+            "Resident memory is the window's process 3 s after it appeared. Nothing was installed.",
+            "",
+            "| Manager | Startup | Resident | Screenshot |",
+            "|---|---|---|---|",
+        ]
+        for name, case in result.gui.items():
+            if case.get("error"):
+                continue
+            label = MANAGERS[name] if name in MANAGERS else "Fondly (this repo)"
+            rss = f"{case['rss_kb'] / 1024:.0f} MB" if case.get("rss_kb") else "n/a"
+            shot = f"[png]({Path(case['screenshot']).relative_to('docs')})" if case.get("screenshot") else "n/a"
+            lines.append(f"| {label} | {case['startup_ms']} ms | {rss} | {shot} |")
+        lines += [
+            "",
+            "Each shot is the manager's own window, not the desktop, so no other window appears.",
+            "The same folder in every shot: look for folder tiles with photo mosaics in Fondly and",
+            "plain folder icons everywhere else.",
+            "",
+            "One run only: startup varies by a few tens of ms between runs. Fondly ran as a debug",
+            "build (`cargo build`), which inflates both its startup and its memory; the other",
+            "managers are packaged release builds. Its memory also holds the thumbnail cache.",
+        ]
     lines += ["", "## Feature matrix", ""]
     header = "| Feature | Fondly | " + " | ".join(MANAGERS[name].split(" (")[0] for name in managers) + " |"
     lines.append(header)
@@ -397,6 +626,12 @@ def render_plain(result: Result, managers: list[str]) -> str:
     if timings:
         for name, value in timings.items():
             lines.append(f"Fondly scene {name}: {'n/a' if value is None else f'{value:.2f} ms'}")
+    for name, case in result.gui.items():
+        if case.get("error"):
+            lines.append(f"{name} window: {case['error']}")
+            continue
+        rss = f"{case['rss_kb'] / 1024:.0f} MB" if case.get("rss_kb") else "n/a"
+        lines.append(f"{name} window: {case['startup_ms']} ms startup, {rss} resident")
     lines.append("")
     for row in result.capabilities:
         cells = [MARK.get(row["cells"].get(name), "?") for name in [FONDLY, *managers]]
@@ -416,6 +651,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--no-write", action="store_true", help="do not write the doc")
     parser.add_argument("--no-timing", action="store_true", help="skip the scene renders")
     parser.add_argument("--no-tests", action="store_true", help="skip cargo test")
+    parser.add_argument(
+        "--no-gui", action="store_true", help="do not open any manager window"
+    )
+    parser.add_argument(
+        "--screenshots", default=SCREENSHOT_DIR, help="folder for the window screenshots"
+    )
     parser.add_argument("--dry-run", action="store_true", help="print the plan, run nothing")
     parser.add_argument(
         "--managers",
@@ -438,11 +679,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    global SCREENSHOT_DIR
+    SCREENSHOT_DIR = args.screenshots
     steps = ["detect " + ", ".join(args.managers)]
     if not args.no_tests:
         steps.append("cargo test")
     if not args.no_timing:
         steps.append("render " + ", ".join(SCENE_TIMINGS))
+    if not args.no_gui:
+        steps.append("open the installed managers and Fondly in a real window")
     if not args.no_write and not args.json:
         steps.append(f"write {args.out}")
     if args.dry_run:
@@ -451,13 +696,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  would {step}")
         return 0
 
-    result = measure(args.managers, not args.no_timing, not args.no_tests)
+    result = measure(args.managers, not args.no_timing, not args.no_tests, not args.no_gui)
 
     if args.json:
         print(json.dumps({
             "managers": result.managers,
             "fondly": result.fondly,
             "capabilities": result.capabilities,
+            "gui": result.gui,
             "errors": result.errors,
         }, indent=2))
         return 0
@@ -473,7 +719,9 @@ def main(argv: list[str] | None = None) -> int:
         summary = render_plain(result, args.managers).splitlines()
         for line in summary[: 3 + len(args.managers)]:
             print(line)
-    elif not args.plain:
+    elif args.plain:
+        print(render_plain(result, args.managers))
+    else:
         print(render_markdown(result, args.managers))
     if result.errors:
         for error in result.errors:
