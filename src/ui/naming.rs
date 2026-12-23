@@ -171,7 +171,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs new-item-core"]
     fn new_file_button_opens_the_dialog() {
         let dir = TempDir::new("button");
         let s = State::new(dir.path().to_path_buf());
@@ -189,7 +188,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs new-item-core"]
     fn typing_and_enter_creates_the_file() {
         let dir = TempDir::new("type-enter");
         let s = open_naming(dir.path(), NewKind::File);

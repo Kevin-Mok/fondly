@@ -98,6 +98,7 @@ pub fn confirm(s: &mut State, tx: &mut Tx) {
             .position(|e| e.path.as_ref() == path.as_path())
     {
         s.select(at, tx);
+        s.picked = true;
     }
 }
 
@@ -250,7 +251,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs other-kind"]
     fn created_dotfile_is_shown() {
         let tmp = TempDir::new("dotfile");
         tmp.file("a.jpg");

@@ -213,11 +213,7 @@ fn columns_from(value: &str) -> Option<Vec<Column>> {
     for name in value.split(',') {
         columns.push(column_from(name)?);
     }
-    if columns.is_empty() {
-        None
-    } else {
-        Some(columns)
-    }
+    columns.contains(&Column::Name).then_some(columns)
 }
 
 #[cfg(test)]
@@ -301,6 +297,12 @@ mod tests {
             !tmp.path().join("view.tmp").exists(),
             "the temporary file is renamed away"
         );
+    }
+
+    #[test]
+    fn saved_columns_always_hold_name() {
+        assert_eq!(columns_from("Size"), None);
+        assert_eq!(columns_from("Name,Size"), Some(vec![Column::Name, Column::Size]));
     }
 
     #[test]
