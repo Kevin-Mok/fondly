@@ -2,3 +2,4 @@
 /.worktrees
 /snapshots
 /.local
+__pycache__/
