@@ -69,6 +69,14 @@ fn is_mount_root(dir: &Path) -> bool {
     }
 }
 
+/// The open tile menu: the entry it is for and the window point it was asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Menu {
+    pub at: usize,
+    pub x: f32,
+    pub y: f32,
+}
+
 pub struct State {
     /// The folder given on the command line, if any.
     pub root: Option<PathBuf>,
@@ -113,6 +121,8 @@ pub struct State {
     pub anchor: usize,
     /// The files the open delete dialog is about.
     pub confirm_delete: Option<Vec<Arc<Path>>>,
+    /// The open tile menu: its entry and where it was asked for.
+    pub menu: Option<Menu>,
     pub error: Option<String>,
     /// `None` in tests and snapshots.
     pub loader: Option<Loader>,
@@ -150,6 +160,7 @@ impl State {
             marked: Vec::new(),
             anchor: 0,
             confirm_delete: None,
+            menu: None,
             error: None,
             loader: None,
         }
@@ -274,6 +285,9 @@ impl State {
         if clears_marked(&action) {
             self.marked.clear();
         }
+        if !matches!(action, Action::OpenMenu(..)) {
+            self.menu = None;
+        }
         match action {
             Action::Type(text) => self.type_text(&text, tx),
             Action::ZoomIn => self.zoom(true, tx),
@@ -344,6 +358,15 @@ impl State {
             Action::ToggleMark(i) => self.toggle_mark(i, tx),
             Action::MarkTo(i) => self.mark_to(i, tx),
             Action::MarkAll => self.mark_all(),
+            Action::OpenMenu(i, [x, y]) => {
+                self.menu = None;
+                if self.screen == Screen::Grid && i < self.entries.len() {
+                    self.select(i, tx);
+                    self.menu = Some(Menu { at: i, x, y });
+                }
+            }
+            // The clear above is the close.
+            Action::CloseMenu => {}
             Action::SetSort(sort) => self.set_sort(sort),
             Action::Rescan => self.rescan(),
             Action::ToggleFolders => {
@@ -1943,6 +1966,81 @@ mod tests {
                 Some(vec![c]),
                 "the viewer asks about its own photo only"
             );
+        }
+    }
+
+    /// The card's own tests, under a `menu` module so `cargo test menu` runs them all.
+    mod menu {
+        use super::*;
+
+        #[test]
+        fn open_menu_targets_that_tile_and_selects_it() {
+            let tmp = TempDir::new("menu-open");
+            tmp.dir("album");
+            tmp.file("a.jpg", 1_700_000_100);
+            tmp.file("b.jpg", 1_700_000_101);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            load(&mut s, tmp.path());
+            let mut tx = Tx::default();
+            s.apply(Action::OpenMenu(2, [120.5, 40.0]), &mut tx);
+            assert_eq!(s.selected, 2, "the menu's tile is selected");
+            assert_eq!(
+                s.menu,
+                Some(Menu {
+                    at: 2,
+                    x: 120.5,
+                    y: 40.0
+                })
+            );
+        }
+
+        #[test]
+        fn any_other_action_closes_the_menu() {
+            let tmp = TempDir::new("menu-other");
+            tmp.file("a.jpg", 1_700_000_100);
+            tmp.file("b.jpg", 1_700_000_101);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            load(&mut s, tmp.path());
+            let mut tx = Tx::default();
+            s.apply(Action::OpenMenu(1, [10.0, 20.0]), &mut tx);
+            assert!(s.menu.is_some());
+            s.apply(Action::Select(0), &mut tx);
+            assert!(s.menu.is_none(), "Select closed the menu");
+            s.apply(Action::OpenMenu(1, [10.0, 20.0]), &mut tx);
+            assert!(s.menu.is_some());
+            s.apply(Action::Move(1), &mut tx);
+            assert!(s.menu.is_none(), "Move closed the menu");
+        }
+
+        #[test]
+        fn close_menu_closes_it() {
+            let tmp = TempDir::new("menu-close");
+            tmp.file("a.jpg", 1_700_000_100);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            load(&mut s, tmp.path());
+            let mut tx = Tx::default();
+            s.apply(Action::OpenMenu(0, [10.0, 20.0]), &mut tx);
+            assert!(s.menu.is_some());
+            s.apply(Action::CloseMenu, &mut tx);
+            assert!(s.menu.is_none());
+            assert_eq!(s.selected, 0, "closing the menu keeps the selection");
+        }
+
+        #[test]
+        fn the_menu_is_grid_only() {
+            let tmp = TempDir::new("menu-viewer");
+            tmp.file("a.jpg", 1_700_000_100);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            load(&mut s, tmp.path());
+            let mut tx = Tx::default();
+            s.apply(Action::Open, &mut tx);
+            assert_eq!(s.screen, Screen::Viewer);
+            s.apply(Action::OpenMenu(0, [10.0, 20.0]), &mut tx);
+            assert!(s.menu.is_none(), "the viewer opens no tile menu");
         }
     }
 

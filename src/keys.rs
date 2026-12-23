@@ -69,6 +69,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Backspace if s.screen == Screen::Viewer => Action::Back,
         Key::Backspace => Action::Parent,
         Key::Escape if s.screen == Screen::Viewer => Action::Back,
+        Key::Escape if s.menu.is_some() => Action::CloseMenu,
         Key::Escape => return false,
         Key::Function(11) => Action::FullScreen,
         Key::Text(text) if s.screen == Screen::Viewer => {
@@ -600,6 +601,26 @@ mod tests {
             s.screen = Screen::Viewer;
             let (used, _) = press(&mut s, command('a'));
             assert!(!used, "Ctrl+A is not a viewer key");
+        }
+    }
+
+    /// The card's own test, under a `menu` module so `cargo test menu` runs it.
+    mod menu {
+        use super::*;
+
+        #[test]
+        fn escape_closes_the_menu() {
+            let tmp = TempDir::new("menu-escape");
+            tmp.file("a.jpg", 1_700_000_100);
+            let mut s = state_at(tmp.path(), &["a.jpg"]);
+            let mut tx = Tx::default();
+            s.apply(Action::OpenMenu(0, [30.0, 40.0]), &mut tx);
+            assert!(s.menu.is_some());
+            let (used, _) = press(&mut s, key(Key::Escape));
+            assert!(used, "Esc closes the open menu");
+            assert!(s.menu.is_none());
+            let (used, _) = press(&mut s, key(Key::Escape));
+            assert!(!used, "without a menu Esc stays unused in the grid");
         }
     }
 }

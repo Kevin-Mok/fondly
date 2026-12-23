@@ -5,7 +5,8 @@
 //! at the entries it shows, and zooms with `Ctrl` + wheel, the slider or the top-bar buttons.
 use crate::state::State;
 use crate::types::{
-    Action, Entry, Kind, Slot, SlotKey, Sort, SortKey, Want, default_for, descending, flipped,
+    Action, Entry, Kind, Screen, Slot, SlotKey, Sort, SortKey, Want, default_for, descending,
+    flipped,
 };
 use crate::ui::{sidebar, theme};
 use crate::zoom::want_for;
@@ -23,6 +24,10 @@ const BADGE: f32 = 40.0;
 const SLIDER_W: f32 = 120.0;
 /// The zoom slider's thumb diameter, in points.
 const THUMB: f32 = 10.0;
+/// The tile menu's width, in points.
+const MENU_W: f32 = 168.0;
+/// One tile menu row's height, in points.
+const MENU_ROW_H: f32 = 28.0;
 /// The slider snaps to this many columns, from 1 tile across to 10 tiles across.
 const SLIDER_MAX_COLS: usize = 10;
 /// The smallest cell the slider may pick while it reaches ten columns.
@@ -377,6 +382,67 @@ fn tile(s: &State, i: usize) -> El {
                 s.apply(Action::Open, tx);
             }
         })
+        .on_secondary_press(
+            move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| {
+                s.apply(Action::OpenMenu(i, [press.x, press.y]), tx)
+            },
+        )
+}
+
+/// Keeps a tile menu of `rows` rows at `x, y`, 8 pt inside the window `win`.
+fn menu_origin(x: f32, y: f32, win: [f32; 2], rows: usize) -> [f32; 2] {
+    let last_x = (win[0] - MENU_W - 8.0).max(8.0);
+    let last_y = (win[1] - MENU_ROW_H * rows as f32 - 8.0).max(8.0);
+    [x.clamp(8.0, last_x), y.clamp(8.0, last_y)]
+}
+
+/// One menu row: its key, caption and the action it applies to the menu's entry.
+fn menu_row(key: &'static str, caption: &str, at: usize, action: Action) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .h(MENU_ROW_H)
+        .px(10.0)
+        .center_y()
+        .hover_fill(theme::border())
+        .child(
+            text(caption.to_string())
+                .font(type_::LABEL)
+                .color(theme::text())
+                .truncate_middle(),
+        )
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.apply(Action::Select(at), tx);
+            s.apply(action.clone(), tx);
+        })
+}
+
+/// The right-click menu for the tile it was opened on. A folder gets Open only.
+fn context_menu(s: &State) -> Option<El> {
+    if s.screen != Screen::Grid {
+        return None;
+    }
+    let menu = s.menu?;
+    let entry = s.entries.get(menu.at)?;
+    let rows = if entry.kind == Kind::Folder { 1 } else { 2 };
+    let [x, y] = menu_origin(menu.x, menu.y, s.win, rows);
+    let mut sheet = col()
+        .absolute(x, y)
+        .w(MENU_W)
+        .radius(theme::RADIUS)
+        .fill(theme::raised())
+        .border(1.0, theme::border())
+        .shadow(4.0, 12.0, theme::viewer_bg())
+        .child(menu_row("menu-open", "Open", menu.at, Action::Open));
+    if entry.kind != Kind::Folder {
+        sheet = sheet.child(menu_row(
+            "menu-trash",
+            "Move to Trash",
+            menu.at,
+            Action::AskDelete,
+        ));
+    }
+    Some(sheet)
 }
 
 /// The scrolling virtual grid. Its tiles are keyed by path, so `Tx::scroll_into_view` finds them.
@@ -713,7 +779,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .min_h(0.0)
             .child(grid_view(s, grid_w))
     };
-    col()
+    let mut screen = col()
         .key("grid-screen")
         .w_full()
         .h_full()
@@ -721,6 +787,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_layout_tx(on_root_layout)
         .child(top_bar(s, grid_w))
         .child(body)
+        .on_background_press(|s: &mut State, tx: &mut Tx| s.apply(Action::CloseMenu, tx));
+    if let Some(menu) = context_menu(s) {
+        screen = screen.child(menu);
+    }
+    screen
 }
 
 #[cfg(test)]
@@ -1297,6 +1368,71 @@ mod tests {
             rt.click("nav-back");
             assert_eq!(rt.state.dir, dir, "the button went back");
             assert_eq!(focusable(&rt, "nav-forward"), Some(true), "Forward leads on");
+        }
+    }
+
+    /// The card's own tests, under a `menu` module so `cargo test menu` runs them all.
+    mod menu {
+        use super::*;
+
+        fn menu_rt(name: &str) -> Runtime<State> {
+            let dir = temp_dir(name);
+            let mut s = State::new(dir.clone());
+            s.entries = vec![
+                make_entry(&dir, 0, "a.jpg", Kind::Image),
+                make_entry(&dir, 1, "b.jpg", Kind::Image),
+                make_folder_entry(&dir, 2, "album"),
+            ];
+            let mut rt = Runtime::new(s, view, (1_000.0, 700.0), Env::new(true, 1.0));
+            rt.frame(1.0 / 60.0);
+            rt
+        }
+
+        #[test]
+        fn menu_rows_open_and_trash_their_target() {
+            let mut rt = menu_rt("menu-rows");
+            rt.update(|s, tx| s.apply(Action::OpenMenu(1, [300.0, 200.0]), tx));
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.menu.is_some(), "no menu mounted");
+            rt.click("menu-trash");
+            let asked = rt
+                .state
+                .confirm_delete
+                .clone()
+                .expect("Trash asked about the target");
+            assert_eq!(asked.len(), 1);
+            assert_eq!(&*asked[0], &*rt.state.entries[1].path);
+            assert_eq!(rt.state.menu, None, "the row closed the menu");
+
+            rt.update(|s, tx| s.apply(Action::CancelDelete, tx));
+            rt.update(|s, tx| s.apply(Action::OpenMenu(1, [300.0, 200.0]), tx));
+            rt.frame(1.0 / 60.0);
+            rt.click("menu-open");
+            assert_eq!(rt.state.screen, Screen::Viewer, "Open opened the target");
+
+            rt.update(|s, tx| s.apply(Action::Back, tx));
+            rt.update(|s, tx| s.apply(Action::OpenMenu(2, [600.0, 400.0]), tx));
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.menu.is_some(), "a folder has a menu");
+            let elements = rt.elements();
+            let live = |key: &str| {
+                elements
+                    .iter()
+                    .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+            };
+            assert!(live("menu-open"), "the folder menu lost its Open row");
+            assert!(!live("menu-trash"), "a folder has no Trash row");
+        }
+
+        #[test]
+        fn menu_origin_stays_inside_the_window() {
+            let win = [1_000.0, 700.0];
+            assert_eq!(menu_origin(100.0, 120.0, win, 2), [100.0, 120.0]);
+            let [x, y] = menu_origin(980.0, 690.0, win, 2);
+            assert!(x >= 8.0 && y >= 8.0, "{x}, {y}");
+            assert!(x + MENU_W <= win[0] - 8.0, "{x} overhangs");
+            assert!(y + MENU_ROW_H * 2.0 <= win[1] - 8.0, "{y} overhangs");
+            assert_eq!(menu_origin(-50.0, -10.0, win, 2), [8.0, 8.0]);
         }
     }
 

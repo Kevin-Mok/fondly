@@ -156,6 +156,9 @@ pub enum Action {
     MarkTo(usize),
     /// Mark every file in the folder. Grid only.
     MarkAll,
+    /// Open the tile menu at a point in window points. Grid only.
+    OpenMenu(usize, [f32; 2]),
+    CloseMenu,
 }
 
 #[cfg(test)]
