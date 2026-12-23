@@ -46,19 +46,6 @@ fn window(s: &State, cx: &Cx<State>) -> [f32; 2] {
     if w > 0.0 && h > 0.0 { [w, h] } else { s.win }
 }
 
-/// The previous index, if any. Never wraps. Test-only: the peeks go through [`State::neighbour`],
-/// which skips files with no preview, and this pins the plain arithmetic it was built from.
-#[cfg(test)]
-fn prev_index(selected: usize) -> Option<usize> {
-    selected.checked_sub(1)
-}
-
-/// The next index, if any. Never wraps. Test-only, as [`prev_index`].
-#[cfg(test)]
-fn next_index(selected: usize, len: usize) -> Option<usize> {
-    (selected + 1 < len).then_some(selected + 1)
-}
-
 /// The longest side a slot was made for, so tiers and full-size reads compare directly.
 fn slot_px(want: Want) -> u32 {
     match want {
@@ -816,16 +803,6 @@ mod tests {
         assert!(toolbar_shown(HIDE_AFTER_MS - 1, 0));
         assert!(!toolbar_shown(HIDE_AFTER_MS, 0));
         assert!(!toolbar_shown(HIDE_AFTER_MS + 5_000, 0));
-    }
-
-    #[test]
-    fn selection_indices_never_wrap() {
-        assert_eq!(prev_index(0), None);
-        assert_eq!(prev_index(2), Some(1));
-        assert_eq!(next_index(0, 0), None);
-        assert_eq!(next_index(0, 1), None);
-        assert_eq!(next_index(0, 2), Some(1));
-        assert_eq!(next_index(1, 2), None);
     }
 
     #[test]

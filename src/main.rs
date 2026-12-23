@@ -650,12 +650,12 @@ fn preload_viewer(s: &mut State, want: Want) {
     let Some(current) = selected_index(s) else {
         return;
     };
-    let len = s.entries.len();
-    let at = [current.checked_sub(1), Some(current), Some(current + 1)]
-        .into_iter()
-        .flatten()
-        .filter(|&at| at < len);
-    for index in at {
+    let at = [
+        Some(current),
+        s.neighbour(current, -1),
+        s.neighbour(current, 1),
+    ];
+    for index in at.into_iter().flatten() {
         preload_one(s, index, want);
     }
 }
@@ -1339,7 +1339,8 @@ mod tests {
         assert!(!state.entries.is_empty());
         // The selected photo and its two neighbours, exactly as the viewer asks for them.
         for (at, entry) in state.entries.iter().enumerate() {
-            let near = at.abs_diff(state.selected) <= 1;
+            let near = at == state.selected
+                || [-1, 1].map(|step| state.neighbour(state.selected, step)).contains(&Some(at));
             assert_eq!(
                 state.slots.contains_key(&(entry.path.clone(), want)),
                 near,

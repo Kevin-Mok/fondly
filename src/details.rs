@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long `ffprobe` may take before it is ended.
@@ -38,10 +38,10 @@ struct Shared {
     stop: AtomicBool,
 }
 
-/// The background thread. Dropping it ends the thread.
+/// The background thread. Dropping it ends the thread after its current read, without waiting:
+/// a picker must not keep an app waiting for `ffprobe`.
 pub struct Worker {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
@@ -51,14 +51,11 @@ impl Worker {
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
         });
-        let thread = {
+        {
             let shared = shared.clone();
-            thread::spawn(move || work(shared, handle))
-        };
-        Worker {
-            shared,
-            thread: Some(thread),
+            thread::spawn(move || work(shared, handle));
         }
+        Worker { shared }
     }
 
     /// Replaces the queue. The first ask is the most urgent.
@@ -72,9 +69,6 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         self.shared.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 

@@ -38,7 +38,10 @@ pub fn list_with(dir: &Path, sort: Sort, hidden: bool) -> io::Result<(Vec<Entry>
             continue;
         }
         let path = item.path();
-        let meta = item.metadata()?;
+        // Follows links. A broken link, or a file deleted meanwhile, is left out.
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
         let mtime = meta
             .modified()
             .ok()
@@ -612,6 +615,22 @@ mod tests {
         assert_eq!(one(&entries, "b.zip").kind, Kind::Other);
         assert_eq!(one(&entries, "c.md").kind, Kind::Other);
         assert_eq!(one(&entries, "Makefile").kind, Kind::Other);
+    }
+
+    #[test]
+    fn links_are_listed_as_what_they_point_to() {
+        let tmp = TempDir::new("links");
+        tmp.dir("album");
+        tmp.file("a.jpg", 1);
+        let link = |to: &str, name: &str| {
+            std::os::unix::fs::symlink(tmp.path().join(to), tmp.path().join(name)).unwrap()
+        };
+        link("album", "z-album");
+        link("a.jpg", "b.jpg");
+        link("gone", "broken");
+        let (folders, entries) = list_full(tmp.path(), Sort::NameAsc).expect("list_full");
+        assert_eq!(names(&folders), ["album", "z-album"]);
+        assert_eq!(names(&entries), ["a.jpg", "b.jpg"], "a broken link is left out");
     }
 
     #[test]

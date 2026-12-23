@@ -38,7 +38,10 @@ pub fn choice(s: &State) -> Vec<PathBuf> {
             }
         }
         PickMode::Dir => match s.entries.get(s.selected) {
-            Some(e) if e.kind == Kind::Folder => vec![e.path.to_path_buf()],
+            // A folder opens with its first entry highlighted, which nobody chose.
+            Some(e) if e.kind == Kind::Folder && (s.picked || s.selected > 0) => {
+                vec![e.path.to_path_buf()]
+            }
             _ => vec![s.dir.clone()],
         },
     }
@@ -85,7 +88,7 @@ pub fn accept(s: &mut State, tx: &mut Tx) {
             s.go(target);
             return;
         }
-        if target.is_file() {
+        if target.exists() {
             if let Some(pick) = &mut s.pick {
                 pick.overwrite = Some(target);
             }
@@ -359,7 +362,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs pick-core"]
     fn open_on_a_file_accepts_in_open_mode() {
         let mut f = Fixture::new("open-accept", PickMode::Open, true, "", &[], &["a.jpg"]);
         let mut tx = Tx::default();
@@ -384,7 +386,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs pick-core"]
     fn dir_mode_hides_files() {
         let f = Fixture::new("dir-files", PickMode::Dir, true, "", &["inner"], &["a.jpg"]);
         assert_eq!(f.s.entries[0].name.as_ref(), "inner");
@@ -430,7 +431,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs new-item-core"]
     fn save_choice_returns_the_folder_and_name() {
         let f = Fixture::new(
             "save-choice",
@@ -449,7 +449,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs new-item-core"]
     fn save_asks_before_replacing() {
         let mut f = Fixture::new("replace", PickMode::Save, false, "", &[], &["a.jpg"]);
         f.s.pick_name = TextEdit::new("a.jpg");
@@ -466,7 +465,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs new-item-core"]
     fn save_enters_a_folder_of_the_same_name() {
         let mut f = Fixture::new("save-folder", PickMode::Save, false, "", &["a.jpg"], &[]);
         f.s.pick_name = TextEdit::new("a.jpg");
@@ -483,8 +481,21 @@ mod tests {
 
     #[test]
     fn dir_accept_returns_the_selected_folder_else_the_current_folder() {
-        let f = Fixture::new("dir-folder", PickMode::Dir, true, "", &["inner"], &[]);
-        assert_eq!(choice(&f.s), vec![f.at("inner")], "the selected folder");
+        let mut f = Fixture::new("dir-folder", PickMode::Dir, true, "", &["a", "inner"], &[]);
+        assert_eq!(
+            choice(&f.s),
+            vec![f.s.dir.clone()],
+            "the folder highlighted by default was never chosen"
+        );
+        let mut tx = Tx::default();
+        f.s.apply(Action::Select(0), &mut tx);
+        assert_eq!(choice(&f.s), vec![f.at("a")], "the clicked folder");
+        f.s.apply(Action::Move(1), &mut tx);
+        assert_eq!(choice(&f.s), vec![f.at("inner")], "the folder moved to");
+        f.s.apply(Action::AskNew(naming::NewKind::Folder), &mut tx);
+        f.s.name_edit = TextEdit::new("0-new");
+        f.s.apply(Action::ConfirmNew, &mut tx);
+        assert_eq!(choice(&f.s), vec![f.at("0-new")], "the folder just made");
         let f = Fixture::new("dir-empty", PickMode::Dir, true, "", &[], &[]);
         assert_eq!(
             choice(&f.s),
@@ -531,7 +542,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs pick-core"]
     fn accept_writes_the_result_and_quits() {
         let mut f = Fixture::new("accept-writes", PickMode::Open, true, "", &[], &["a.jpg"]);
         let mut tx = Tx::default();
@@ -549,7 +559,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs pick-core"]
     fn overwrite_answers_with_the_file_it_asked_about() {
         let mut f = Fixture::new("overwrite", PickMode::Save, false, "a.jpg", &[], &["a.jpg"]);
         let asked = f.at("a.jpg");
@@ -704,7 +713,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs pick-core"]
     fn filter_lists_only_matching_files() {
         let mut f = Fixture::new(
             "filter-list",
