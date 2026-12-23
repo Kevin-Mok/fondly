@@ -40,6 +40,10 @@ A failed card relaunches once with the failing output in `N`, on one line. A sec
 
 Run `date` before each card. No card starts after 09:30. At 10:00 stop everything, even mid-card: leave the checkout clean, with no worker running, and finish `NIGHT_NOTE.md`.
 
+## Turn
+
+Do the whole run in one turn. Do not end the turn until every card is done or held and `NIGHT_NOTE.md` is finished, or it is 10:00. If you must stop early, write why under "Workarounds" in `NIGHT_NOTE.md` before you stop. Keep your own context small: reread only the plan's card table, the card you are judging and `NIGHT_NOTE.md`, never the whole plan again.
+
 ## End of run
 
 Finish `NIGHT_NOTE.md` with the branch name, what was done, how it was tested with the evidence you saw, what is still untested, "Decisions I made for you", "Workarounds", the complete manual-action checklist, and the questions for Kevin. Each question offers two or three options with a recommendation and sits in its own section at the end. The first question is what to do with the night branch.
