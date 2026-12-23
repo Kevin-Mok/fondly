@@ -8,7 +8,7 @@ use crate::types::{
     Action, Entry, Kind, Screen, Slot, SlotKey, Sort, SortKey, Want, default_for, descending,
     flipped,
 };
-use crate::ui::{sidebar, theme};
+use crate::ui::{sidebar, statusbar, theme};
 use crate::zoom::want_for;
 use rune::tok::type_;
 use rune::{Cx, Drag, El, ScrollSpec, Shape, SurfaceFit, Tx, VisibleRows, col, el, row, text};
@@ -787,6 +787,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_layout_tx(on_root_layout)
         .child(top_bar(s, grid_w))
         .child(body)
+        .child(statusbar::view(s, cx))
         .on_background_press(|s: &mut State, tx: &mut Tx| s.apply(Action::CloseMenu, tx));
     if let Some(menu) = context_menu(s) {
         screen = screen.child(menu);
@@ -1328,6 +1329,28 @@ mod tests {
         let (tile, _) = rt.presented(&key).expect("tile");
         assert!(tile[0] >= theme::SIDEBAR_W + theme::GAP - 0.5, "{tile:?}");
         assert!(tile[1] >= theme::TOP_BAR_H + theme::GAP - 0.5, "{tile:?}");
+    }
+
+    #[test]
+    fn status_bar_is_mounted_under_the_grid() {
+        let rt = settle(20);
+        let ([_, grid_y, _, grid_h], _) = rt.presented("grid-scroll").expect("the grid");
+        let ([bar_x, bar_y, bar_w, bar_h], _) = rt.presented("status-bar").expect("the status bar");
+        assert_eq!(bar_h, theme::STATUS_BAR_H, "the bar's height");
+        assert!(
+            bar_x <= 0.5 && (bar_w - 1_200.0).abs() < 1.0,
+            "the bar does not span the window: {bar_x}, {bar_w}"
+        );
+        assert!(
+            bar_y >= grid_y + grid_h - 0.5,
+            "the bar overlaps the grid: {bar_y} against {}",
+            grid_y + grid_h
+        );
+        assert!(
+            bar_y + bar_h <= 800.5,
+            "the bar hangs past the window: {}",
+            bar_y + bar_h
+        );
     }
 
     /// The card's own tests, under a `history` module so `cargo test history` runs them all.

@@ -31,5 +31,6 @@ pub const SIDEBAR_W: f32 = 220.0;
 pub const GAP: f32 = 12.0;
 pub const RADIUS: f32 = 6.0;
 pub const PEEK_W: f32 = 72.0;
+pub const STATUS_BAR_H: f32 = 28.0;
 /// Filenames are hidden below this cell size.
 pub const NAME_MIN_CELL: f32 = 120.0;
