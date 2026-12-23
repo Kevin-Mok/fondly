@@ -882,7 +882,7 @@ Tick a card only after its done-check passed, its diff was read and the branch w
   rendered and match the Design section: mosaics, badges, "No photos", muted toggle when hidden
 - [x] nav-history `47945c1`, `10 passed`, full suite 203 + 39. `grid` still renders, Back and
   Forward muted at the start
-- [ ] type-ahead
+- [x] type-ahead `fddce2c`, `6 passed`, full suite 209 + 39
 - [ ] sort-options
 - [ ] multi-select
 - [ ] context-menu
