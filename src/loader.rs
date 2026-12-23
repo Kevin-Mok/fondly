@@ -171,6 +171,8 @@ fn eviction_targets(
 struct Queues {
     photos: VecDeque<Job>,
     videos: VecDeque<Job>,
+    /// Folder jobs, run before any queued photo.
+    folders: VecDeque<Job>,
 }
 
 impl Queues {
@@ -178,18 +180,18 @@ impl Queues {
     fn replace(&mut self, jobs: Vec<Job>) {
         self.photos.clear();
         self.videos.clear();
+        self.folders.clear();
         for job in jobs {
             match job.kind {
                 Kind::Image => self.photos.push_back(job),
                 Kind::Video => self.videos.push_back(job),
-                // `folder-loader` runs these
-                Kind::Folder => {}
+                Kind::Folder => self.folders.push_back(job),
             }
         }
     }
 
     fn pending(&self) -> usize {
-        self.photos.len() + self.videos.len()
+        self.photos.len() + self.videos.len() + self.folders.len()
     }
 }
 
@@ -912,6 +914,69 @@ fn decode_side(want: Want) -> u32 {
     }
 }
 
+/// The mosaic for `dir` at `side` pixels. `cached` reads a file's thumbnail from the cache and
+/// `fallback` reads its stored preview. `Err` carries the tile's reason.
+pub fn folder_thumbnail(
+    dir: &Path,
+    side: u32,
+    cached: &dyn Fn(&Path, i64, Tier) -> Option<Rgba>,
+    fallback: &dyn Fn(&Path) -> Option<Rgba>,
+) -> Result<Rgba, String> {
+    let (folders, mut files) = crate::fsmodel::list(dir, crate::types::Sort::DateDesc)
+        .map_err(|error| format!("{}: {error}", dir.display()))?;
+    if files.is_empty()
+        && let Some(first) = folders.first()
+    {
+        files = crate::fsmodel::list(first, crate::types::Sort::DateDesc)
+            .map_err(|error| format!("{}: {error}", first.display()))?
+            .1;
+    }
+    let mut samples = Vec::new();
+    let tiers: &[Tier] = if side >= Tier::XLarge as u32 {
+        &[Tier::XxLarge, Tier::XLarge, Tier::Large]
+    } else {
+        &[Tier::XLarge, Tier::Large]
+    };
+    for index in crate::mosaic::pick(files.len(), crate::mosaic::MAX_SAMPLES) {
+        let entry = &files[index];
+        let image = tiers
+            .iter()
+            .find_map(|tier| cached(&entry.path, entry.mtime, *tier))
+            .or_else(|| fallback(&entry.path));
+        if let Some(image) = image {
+            samples.push(image);
+        }
+    }
+    crate::mosaic::compose(&samples, crate::mosaic::seed(dir), side)
+        .ok_or_else(|| "No photos".to_string())
+}
+
+fn run_folder(shared: &Arc<Shared>, job: Job) {
+    if let Some(why) = shared.failure(&job) {
+        shared.failed(job, why);
+        return;
+    }
+    let side = decode_side(job.want).min(1024);
+    let ops = shared.ops.clone();
+    let image = folder_thumbnail(
+        &job.path,
+        side,
+        &|path, mtime, tier| (ops.cache_read)(path, mtime, tier),
+        &|path| {
+            (ops.read_head)(path)
+                .ok()
+                .and_then(|head| (ops.quick)(path, &head))
+        },
+    );
+    match image {
+        Ok(image) => shared.done(Delivery::Ready(job.path.clone(), job.want, image)),
+        Err(why) => {
+            let why = shared.remember_failure(&job, why);
+            shared.failed(job, why)
+        }
+    }
+}
+
 fn run_quick(shared: &Arc<Shared>, job: Job, head: Vec<u8>) {
     if let Some(image) = (shared.ops.quick)(&job.path, &head) {
         shared.deliver(Delivery::Ready(
@@ -1044,6 +1109,7 @@ fn reader_loop(shared: Arc<Shared>) {
 enum Unit {
     Decode(DecodeTask),
     Intake(Job),
+    Folder(Job),
 }
 
 fn decoder_loop(shared: Arc<Shared>) {
@@ -1063,6 +1129,11 @@ fn decoder_loop(shared: Arc<Shared>) {
                 {
                     break Unit::Decode(inner.decodes.remove(index).unwrap());
                 }
+                if let Some(job) = inner.q.folders.pop_front() {
+                    inner.running += 1;
+                    inner.in_flight.insert((job.path.clone(), job.want));
+                    break Unit::Folder(job);
+                }
                 if let Some(job) = inner.q.photos.pop_front() {
                     inner.running += 1;
                     inner.in_flight.insert((job.path.clone(), job.want));
@@ -1081,6 +1152,7 @@ fn decoder_loop(shared: Arc<Shared>) {
             Unit::Decode(DecodeTask::Quick { job, head }) => run_quick(&shared, job, head),
             Unit::Decode(DecodeTask::Whole { job, bytes }) => run_whole(&shared, job, bytes),
             Unit::Intake(job) => run_intake(&shared, job),
+            Unit::Folder(job) => run_folder(&shared, job),
         }
     }
 }
@@ -2298,5 +2370,158 @@ mod tests {
             }
             other => panic!("expected NoPreview, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn folder_job_waits_in_its_own_queue() {
+        let mut q = Queues::default();
+        let photo = job("/t/a.jpg", Kind::Image, Want::Thumb(Tier::Large));
+        let folder = job("/t/album", Kind::Folder, Want::Thumb(Tier::XLarge));
+        q.replace(vec![photo.clone(), folder.clone()]);
+        assert_eq!(
+            q.folders.iter().cloned().collect::<Vec<_>>(),
+            vec![folder],
+            "the folder job did not land in its own queue"
+        );
+        assert_eq!(
+            q.photos.iter().cloned().collect::<Vec<_>>(),
+            vec![photo],
+            "the photo job left its queue"
+        );
+        assert_eq!(q.pending(), 2, "pending did not count the folder job");
+    }
+
+    fn folder_job(path: &Path, want: Want) -> Job {
+        Job {
+            path: Arc::from(path),
+            mtime: 1,
+            kind: Kind::Folder,
+            want,
+        }
+    }
+
+    /// Cached solids for every photo under `dir`, by name, so a mosaic needs no disk.
+    fn cached_solids(dir: &Path) -> CacheRead {
+        let dir = dir.to_path_buf();
+        Arc::new(move |path, _, _| path.starts_with(&dir).then(|| rgba(64, 64)))
+    }
+
+    #[test]
+    fn folder_job_delivers_a_mosaic_from_cached_thumbnails() {
+        let dir = Scratch::new("folder-cached");
+        for name in ["01.jpg", "02.jpg", "03.jpg"] {
+            fs::write(dir.path().join(name), b"photo").unwrap();
+        }
+        let (sink, rx) = channel_sink();
+        let ops = Ops {
+            cache_read: cached_solids(dir.path()),
+            ..blank_ops()
+        };
+        let engine = Engine::new(ops, sink);
+        let folder = folder_job(dir.path(), Want::Thumb(Tier::XLarge));
+        engine.replace(vec![folder.clone()]);
+        match next_delivery(&rx) {
+            Delivery::Ready(path, want, (w, h, _)) => {
+                assert_eq!(&*path, &*folder.path, "wrong folder delivered");
+                assert_eq!(want, Want::Thumb(Tier::XLarge));
+                assert_eq!((w, h), (512, 512), "the mosaic was not 512 by 512");
+            }
+            Delivery::Failed(_, _, why) => panic!("folder failed: {why}"),
+        }
+    }
+
+    #[test]
+    fn folder_job_borrows_its_first_subfolder() {
+        let dir = Scratch::new("folder-borrow");
+        let album = dir.path().join("album");
+        fs::create_dir_all(&album).unwrap();
+        for name in ["01.jpg", "02.jpg"] {
+            fs::write(album.join(name), b"photo").unwrap();
+        }
+        let (sink, rx) = channel_sink();
+        let ops = Ops {
+            cache_read: cached_solids(dir.path()),
+            ..blank_ops()
+        };
+        let engine = Engine::new(ops, sink);
+        let folder = folder_job(dir.path(), Want::Thumb(Tier::XLarge));
+        engine.replace(vec![folder.clone()]);
+        match next_delivery(&rx) {
+            Delivery::Ready(path, _, (w, h, _)) => {
+                assert_eq!(&*path, &*folder.path);
+                assert_eq!((w, h), (512, 512), "the borrowed mosaic was not 512 by 512");
+            }
+            Delivery::Failed(_, _, why) => panic!("folder failed: {why}"),
+        }
+    }
+
+    #[test]
+    fn folder_job_fails_with_no_photos() {
+        let dir = Scratch::new("folder-none");
+        let (sink, rx) = channel_sink();
+        let engine = Engine::new(blank_ops(), sink);
+        let folder = folder_job(dir.path(), Want::Thumb(Tier::XLarge));
+        engine.replace(vec![folder.clone()]);
+        match next_delivery(&rx) {
+            Delivery::Failed(path, want, why) => {
+                assert_eq!(&*path, &*folder.path);
+                assert_eq!(want, Want::Thumb(Tier::XLarge));
+                assert_eq!(&*why, "No photos");
+            }
+            Delivery::Ready(..) => panic!("an empty folder made a mosaic"),
+        }
+    }
+
+    #[test]
+    fn folder_job_fails_with_an_unreadable_folder() {
+        let dir = Scratch::new("folder-unreadable");
+        let missing = dir.path().join("gone");
+        let (sink, rx) = channel_sink();
+        let engine = Engine::new(blank_ops(), sink);
+        let folder = folder_job(&missing, Want::Thumb(Tier::XLarge));
+        engine.replace(vec![folder]);
+        match next_delivery(&rx) {
+            Delivery::Failed(_, _, why) => {
+                let shown = missing.display().to_string();
+                assert!(why.starts_with(&shown), "unclear reason: {why}");
+            }
+            Delivery::Ready(..) => panic!("a missing folder made a mosaic"),
+        }
+    }
+
+    #[test]
+    fn folder_job_never_reads_a_whole_file() {
+        let dir = Scratch::new("folder-head");
+        fs::write(dir.path().join("01.jpg"), b"photo").unwrap();
+        let whole = Arc::new(AtomicBool::new(false));
+        let whole_flag = whole.clone();
+        let decoded = Arc::new(AtomicBool::new(false));
+        let decode_flag = decoded.clone();
+        let ops = Ops {
+            read_head: Arc::new(|_| Ok(vec![1; 8])),
+            read_all: Arc::new(move |_| {
+                whole_flag.store(true, Ordering::SeqCst);
+                Ok(vec![1; 8])
+            }),
+            quick: Arc::new(|_, _| Some(rgba(32, 32))),
+            decode: Arc::new(move |_, _, _| {
+                decode_flag.store(true, Ordering::SeqCst);
+                Ok(rgba(16, 16))
+            }),
+            ..blank_ops()
+        };
+        let (sink, rx) = channel_sink();
+        let engine = Engine::new(ops, sink);
+        let folder = folder_job(dir.path(), Want::Thumb(Tier::XLarge));
+        engine.replace(vec![folder]);
+        assert!(matches!(next_delivery(&rx), Delivery::Ready(..)));
+        assert!(
+            !whole.load(Ordering::SeqCst),
+            "a folder job read a whole file"
+        );
+        assert!(
+            !decoded.load(Ordering::SeqCst),
+            "a folder job decoded a whole file"
+        );
     }
 }
