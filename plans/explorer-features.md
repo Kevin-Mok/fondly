@@ -880,7 +880,8 @@ Tick a card only after its done-check passed, its diff was read and the branch w
 - [x] folder-grid `1cf7b76`, `6 passed`, full suite 193 + 36
 - [x] folder-scenes `cb53acb`, `4 passed` on `src/main.rs`, full suite 193 + 39. Both scenes
   rendered and match the Design section: mosaics, badges, "No photos", muted toggle when hidden
-- [ ] nav-history
+- [x] nav-history `47945c1`, `10 passed`, full suite 203 + 39. `grid` still renders, Back and
+  Forward muted at the start
 - [ ] type-ahead
 - [ ] sort-options
 - [ ] multi-select
