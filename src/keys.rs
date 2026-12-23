@@ -34,6 +34,13 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.apply(Action::Sidebar, tx);
         return true;
     }
+    if ev.is_command('a') && !ev.mods.shift {
+        if s.screen != Screen::Grid {
+            return false;
+        }
+        s.apply(Action::MarkAll, tx);
+        return true;
+    }
     let action = match &ev.key {
         // Alt+Left and Alt+Right walk the folder history, in the grid only.
         Key::Left if ev.mods.alt => {
@@ -372,7 +379,7 @@ mod tests {
         let mut s = state_at(tmp.path(), &["a.jpg"]);
         let (used, _) = press(&mut s, key(Key::Delete));
         assert!(used);
-        assert_eq!(s.confirm_delete.as_deref(), Some(&*s.entries[0].path));
+        assert_eq!(s.confirm_delete, Some(vec![s.entries[0].path.clone()]));
         let (used, _) = press(&mut s, key(Key::Escape));
         assert!(used);
         assert!(s.confirm_delete.is_none());
@@ -567,6 +574,32 @@ mod tests {
             assert!(used, "F5 was left to the app");
             assert_eq!(s.entries.len(), 2, "the new file was listed");
             assert_eq!(&*s.entries[1].name, "b.jpg");
+        }
+    }
+
+    /// The card's own tests, under a `marked` module so `cargo test marked` runs them all.
+    mod marked {
+        use super::*;
+
+        #[test]
+        fn ctrl_a_marks_every_file_in_the_grid_only() {
+            let tmp = TempDir::new("ctrl-a");
+            tmp.dir("album");
+            tmp.file("a.jpg", 1_700_000_100);
+            tmp.file("b.jpg", 1_700_000_101);
+            let mut s = state_at(tmp.path(), &["album", "a.jpg", "b.jpg"]);
+            let (used, _) = press(&mut s, command('a'));
+            assert!(used, "Ctrl+A was left to the app");
+            assert_eq!(s.marked.len(), 2, "every file, and no folder");
+            let shifted = KeyEvent {
+                key: Key::Command('a'),
+                mods: Mods::CMD | Mods::SHIFT,
+            };
+            let (used, _) = press(&mut s, shifted);
+            assert!(!used, "Shift+Ctrl+A is left to the app");
+            s.screen = Screen::Viewer;
+            let (used, _) = press(&mut s, command('a'));
+            assert!(!used, "Ctrl+A is not a viewer key");
         }
     }
 }

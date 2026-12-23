@@ -150,6 +150,12 @@ pub enum Action {
     ToggleFolders,
     /// Select the first name that starts with this text. Grid only.
     Type(String),
+    /// Mark or unmark tile `i`, which becomes the anchor. Grid only.
+    ToggleMark(usize),
+    /// Mark every file from the anchor to tile `i`. Grid only.
+    MarkTo(usize),
+    /// Mark every file in the folder. Grid only.
+    MarkAll,
 }
 
 #[cfg(test)]

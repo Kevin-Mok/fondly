@@ -289,8 +289,21 @@ fn folder_badge(cell: f32) -> El {
         .child(el().size(width, 12.0 * scale).shape(glyph))
 }
 
+/// The action a press on tile `i` means: extend from the anchor with Shift, toggle the mark
+/// with Ctrl or ⌘, and otherwise select.
+fn press_action(mods: rune::Mods, i: usize) -> Action {
+    if mods.shift {
+        Action::MarkTo(i)
+    } else if mods.ctrl || mods.cmd {
+        Action::ToggleMark(i)
+    } else {
+        Action::Select(i)
+    }
+}
+
 /// One tile: the best slot it has, a play badge for videos, its name when tiles are big enough,
-/// and the accent ring when it is selected. One press selects it; a double press opens it.
+/// the soft ring when it is marked, and the accent ring when it is selected. One press selects it
+/// or marks it; a double press opens it.
 fn tile(s: &State, i: usize) -> El {
     let entry = &s.entries[i];
     let cell = s.cell;
@@ -330,6 +343,15 @@ fn tile(s: &State, i: usize) -> El {
         );
     }
 
+    if s.marked.iter().any(|marked| marked == &entry.path) {
+        children.push(
+            el().absolute(0.0, 0.0)
+                .size(cell, tile_h(cell))
+                .radius(theme::RADIUS)
+                .border(2.0, theme::accent().alpha(0.45)),
+        );
+    }
+
     if i == s.selected {
         // Last, so the picture cannot cover the ring.
         children.push(
@@ -349,7 +371,8 @@ fn tile(s: &State, i: usize) -> El {
         .press_scale(0.97)
         .children(children)
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            s.apply(Action::Select(i), tx);
+            let mods = tx.mods();
+            s.apply(press_action(mods, i), tx);
             if tx.press_clicks() >= 2 {
                 s.apply(Action::Open, tx);
             }
@@ -1274,6 +1297,58 @@ mod tests {
             rt.click("nav-back");
             assert_eq!(rt.state.dir, dir, "the button went back");
             assert_eq!(focusable(&rt, "nav-forward"), Some(true), "Forward leads on");
+        }
+    }
+
+    /// The card's own tests, under a `marked` module so `cargo test marked` runs them all.
+    mod marked {
+        use super::*;
+
+        #[test]
+        fn press_action_marks_by_modifier() {
+            assert_eq!(press_action(Mods::SHIFT, 4), Action::MarkTo(4));
+            assert_eq!(press_action(Mods::CMD, 4), Action::ToggleMark(4));
+            assert_eq!(
+                press_action(
+                    Mods {
+                        ctrl: true,
+                        ..Mods::NONE
+                    },
+                    4
+                ),
+                Action::ToggleMark(4)
+            );
+            assert_eq!(press_action(Mods::NONE, 4), Action::Select(4));
+        }
+
+        #[test]
+        fn marked_tiles_get_a_soft_ring() {
+            let mut rt = settle(3);
+            let marked = rt.state.entries[1].path.clone();
+            rt.update(|s, _| s.marked = vec![marked]);
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+            let key = rt.state.entries[1].path.to_string_lossy().into_owned();
+            let elements = rt.elements();
+            let tile_at = elements
+                .iter()
+                .position(|e| e.key.as_deref() == Some(key.as_str()))
+                .expect("the marked tile mounted");
+            let ring = elements.iter().any(|e| {
+                if e.border_color != Some(theme::accent().alpha(0.45)) {
+                    return false;
+                }
+                let mut parent = e.parent;
+                while let Some(p) = parent {
+                    if p == tile_at {
+                        return true;
+                    }
+                    parent = elements[p].parent;
+                }
+                false
+            });
+            assert!(ring, "no soft ring on the marked tile");
         }
     }
 }

@@ -13,6 +13,7 @@ use fondly::zoom::{self, View};
 use rune::{App, AppHandle, AppSpec, Color, Cx, El, Tx, col, el, row, spacer, text};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -333,8 +334,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Viewer => viewer::view(s, cx),
     };
     let mut root = el().w_full().h_full().fill(theme::bg()).child(screen);
-    if let Some(path) = &s.confirm_delete {
-        root = root.child(confirm_dialog(path));
+    if let Some(paths) = &s.confirm_delete {
+        root = root.child(confirm_dialog(paths));
     }
     if let Some(error) = &s.error {
         root = root.child(error_toast(error));
@@ -353,9 +354,12 @@ fn file_label(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// Asks before moving the file in `confirm_delete` to Trash. Cancel has the focus.
-fn confirm_dialog(path: &Path) -> El {
-    let name = file_label(path);
+/// Asks before moving the files in `confirm_delete` to Trash. Cancel has the focus.
+fn confirm_dialog(paths: &[Arc<Path>]) -> El {
+    let (name, plural) = match paths {
+        [one] => (file_label(one), false),
+        many => (format!("{} files", many.len()), true),
+    };
     let cancel = row()
         .key("confirm-cancel")
         .role("button")
@@ -402,7 +406,14 @@ fn confirm_dialog(path: &Path) -> El {
         .border(1.0, theme::border())
         .child(text("Move to Trash?").color(theme::text()))
         .child(text(name).color(theme::text()))
-        .child(text("This file will be moved to Trash.").color(theme::muted()))
+        .child(
+            text(if plural {
+                "They will be moved to Trash."
+            } else {
+                "This file will be moved to Trash."
+            })
+            .color(theme::muted()),
+        )
         .child(row().gap(8.0).child(spacer()).child(cancel).child(delete));
     el().key("confirm-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -590,7 +601,7 @@ fn scene_viewer_zoomed(s: &mut State) {
 
 fn scene_confirm_delete(s: &mut State) {
     scene_grid(s);
-    s.confirm_delete = s.entries.first().map(|entry| entry.path.clone());
+    s.confirm_delete = s.entries.first().map(|entry| vec![entry.path.clone()]);
 }
 
 fn scene_empty(s: &mut State) {
@@ -1055,7 +1066,8 @@ mod tests {
         let mut state = State::new(std::env::temp_dir());
         scene_confirm_delete(&mut state);
         assert_eq!(state.screen, Screen::Grid);
-        let path = state.confirm_delete.as_ref().expect("a file to delete");
+        let paths = state.confirm_delete.as_ref().expect("a file to delete");
+        let path = paths.first().expect("a file to delete");
         assert!(path.starts_with(fixtures()));
     }
 

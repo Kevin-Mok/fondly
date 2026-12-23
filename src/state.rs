@@ -37,6 +37,19 @@ fn clears_typed(action: &Action) -> bool {
     )
 }
 
+/// Actions that drop the marked files.
+fn clears_marked(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Select(_)
+            | Action::Move(_)
+            | Action::Row(_)
+            | Action::First
+            | Action::Last
+            | Action::Type(_)
+    )
+}
+
 /// `$HOME`, read once per call so tests can pass their own.
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -94,8 +107,12 @@ pub struct State {
     pub actual_pending: bool,
     pub slots: HashMap<SlotKey, Slot>,
     pub sidebar: bool,
-    /// The file the open delete dialog is about.
-    pub confirm_delete: Option<Arc<Path>>,
+    /// Marked files, in entry order. Folders are never marked.
+    pub marked: Vec<Arc<Path>>,
+    /// Where a Shift+click range starts.
+    pub anchor: usize,
+    /// The files the open delete dialog is about.
+    pub confirm_delete: Option<Vec<Arc<Path>>>,
     pub error: Option<String>,
     /// `None` in tests and snapshots.
     pub loader: Option<Loader>,
@@ -130,6 +147,8 @@ impl State {
             actual_pending: false,
             slots: HashMap::new(),
             sidebar: true,
+            marked: Vec::new(),
+            anchor: 0,
             confirm_delete: None,
             error: None,
             loader: None,
@@ -252,6 +271,9 @@ impl State {
             self.typed.clear();
             self.typed_until = None;
         }
+        if clears_marked(&action) {
+            self.marked.clear();
+        }
         match action {
             Action::Type(text) => self.type_text(&text, tx),
             Action::ZoomIn => self.zoom(true, tx),
@@ -303,14 +325,25 @@ impl State {
             Action::FullScreen => tx.toggle_full_screen(),
             Action::Sidebar => self.sidebar = !self.sidebar,
             Action::AskDelete => {
-                if let Some(e) = self.entries.get(self.selected)
+                if self.screen == Screen::Viewer {
+                    if let Some(e) = self.entries.get(self.selected)
+                        && e.kind != crate::types::Kind::Folder
+                    {
+                        self.confirm_delete = Some(vec![e.path.clone()]);
+                    }
+                } else if !self.marked.is_empty() {
+                    self.confirm_delete = Some(self.marked.clone());
+                } else if let Some(e) = self.entries.get(self.selected)
                     && e.kind != crate::types::Kind::Folder
                 {
-                    self.confirm_delete = Some(e.path.clone());
+                    self.confirm_delete = Some(vec![e.path.clone()]);
                 }
             }
             Action::ConfirmDelete => self.confirm_delete(tx),
             Action::CancelDelete => self.confirm_delete = None,
+            Action::ToggleMark(i) => self.toggle_mark(i, tx),
+            Action::MarkTo(i) => self.mark_to(i, tx),
+            Action::MarkAll => self.mark_all(),
             Action::SetSort(sort) => self.set_sort(sort),
             Action::Rescan => self.rescan(),
             Action::ToggleFolders => {
@@ -343,6 +376,66 @@ impl State {
         if let Some(index) = found {
             self.select(index, tx);
         }
+    }
+
+    /// Marks or unmarks tile `index` and makes it the anchor. A folder is only selected.
+    fn toggle_mark(&mut self, index: usize, tx: &mut Tx) {
+        self.select(index, tx);
+        self.anchor = self.selected;
+        let Some(e) = self.entries.get(self.selected) else {
+            return;
+        };
+        if e.kind == crate::types::Kind::Folder {
+            return;
+        }
+        let path = e.path.clone();
+        if let Some(at) = self.marked.iter().position(|marked| *marked == path) {
+            self.marked.remove(at);
+        } else {
+            self.marked.push(path);
+            self.sync_marks();
+        }
+    }
+
+    /// Marks every file from the anchor to `index`, then selects `index`.
+    fn mark_to(&mut self, index: usize, tx: &mut Tx) {
+        let Some(last) = self.entries.len().checked_sub(1) else {
+            return;
+        };
+        let index = index.min(last);
+        let anchor = self.anchor.min(last);
+        for e in &self.entries[anchor.min(index)..=anchor.max(index)] {
+            if e.kind != crate::types::Kind::Folder
+                && !self.marked.iter().any(|marked| marked == &e.path)
+            {
+                self.marked.push(e.path.clone());
+            }
+        }
+        self.sync_marks();
+        self.select(index, tx);
+    }
+
+    fn mark_all(&mut self) {
+        self.marked = self
+            .entries
+            .iter()
+            .filter(|e| e.kind != crate::types::Kind::Folder)
+            .map(|e| e.path.clone())
+            .collect();
+    }
+
+    /// Keeps marks for listed files only, in entry order.
+    fn sync_marks(&mut self) {
+        self.marked = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.kind != crate::types::Kind::Folder
+                    && self.marked.iter().any(|marked| marked == &e.path)
+            })
+            .map(|e| e.path.clone())
+            .collect();
+        self.anchor = self.anchor.min(self.entries.len().saturating_sub(1));
     }
 
     fn zoom(&mut self, up: bool, tx: &mut Tx) {
@@ -603,6 +696,8 @@ impl State {
                 self.selected = 0;
                 self.slots.clear();
                 self.actual_pending = false;
+                self.marked.clear();
+                self.anchor = 0;
                 self.confirm_delete = None;
                 self.error = None;
                 let home = home_dir();
@@ -665,6 +760,7 @@ impl State {
     /// Returns true when the listing worked.
     fn relist(&mut self, sort: Sort) -> bool {
         let selected = self.entries.get(self.selected).map(|e| e.path.clone());
+        let anchor = self.entries.get(self.anchor).map(|e| e.path.clone());
         match self.list(&self.dir, sort) {
             Ok((subdirs, entries)) => {
                 self.subdirs = subdirs;
@@ -673,6 +769,14 @@ impl State {
                     .and_then(|path| self.entries.iter().position(|e| e.path == path))
                     .unwrap_or(self.selected)
                     .min(self.entries.len().saturating_sub(1));
+                if let Some(path) = anchor {
+                    self.anchor = self
+                        .entries
+                        .iter()
+                        .position(|e| e.path == path)
+                        .unwrap_or(self.anchor);
+                }
+                self.sync_marks();
                 self.request();
                 true
             }
@@ -695,6 +799,7 @@ impl State {
 
     fn rescan(&mut self) {
         let selected = self.entries.get(self.selected).map(|e| e.path.clone());
+        let anchor = self.entries.get(self.anchor).map(|e| e.path.clone());
         let old: HashMap<Arc<Path>, i64> = self
             .entries
             .iter()
@@ -718,12 +823,19 @@ impl State {
                         (Some(before), Some(now)) => before == now,
                         _ => false,
                     });
-                if self
-                    .confirm_delete
-                    .as_ref()
-                    .is_some_and(|confirm| !new.contains_key(confirm))
-                {
-                    self.confirm_delete = None;
+                if let Some(path) = anchor {
+                    self.anchor = self
+                        .entries
+                        .iter()
+                        .position(|e| e.path == path)
+                        .unwrap_or(self.anchor);
+                }
+                self.sync_marks();
+                if let Some(confirm) = self.confirm_delete.as_mut() {
+                    confirm.retain(|path| new.contains_key(path));
+                    if confirm.is_empty() {
+                        self.confirm_delete = None;
+                    }
                 }
                 self.error = None;
                 self.request();
@@ -735,35 +847,48 @@ impl State {
     }
 
     fn confirm_delete(&mut self, tx: &mut Tx) {
-        let Some(path) = self.confirm_delete.take() else {
+        let Some(paths) = self.confirm_delete.take() else {
             return;
         };
-        let argument = path.clone();
-        let shown = path.display().to_string();
-        if let Err(error) = tx
-            .trash_paths([argument.as_ref()], move |state: &mut State, result, _| {
-                state.trash_result(&path, result)
-            })
-        {
+        let shown = match paths.len() {
+            1 => paths[0].display().to_string(),
+            count => format!("{count} files"),
+        };
+        let queued = paths.clone();
+        if let Err(error) = tx.trash_paths(queued, move |state: &mut State, result, _| {
+            state.trash_result(&paths, result)
+        }) {
             self.error = Some(format!("couldn't move {shown} to Trash: {error}"));
         }
     }
 
-    fn trash_result(&mut self, path: &Arc<Path>, result: Result<(), TrashError>) {
+    fn trash_result(&mut self, paths: &[Arc<Path>], result: Result<(), TrashError>) {
         match result {
             Ok(()) => {
-                self.slots.retain(|(slot, _), _| slot != path);
-                if let Some(index) = self.entries.iter().position(|e| e.path == *path) {
-                    self.entries.remove(index);
-                    self.selected = index.min(self.entries.len().saturating_sub(1));
+                let mut indices = Vec::new();
+                for path in paths {
+                    if let Some(index) = self.entries.iter().position(|e| &e.path == path) {
+                        self.slots.retain(|(slot, _), _| slot != path);
+                        indices.push(index);
+                    }
+                }
+                indices.sort_unstable();
+                let removed = indices.len();
+                for index in indices.iter().rev() {
+                    self.entries.remove(*index);
+                }
+                if removed > 0 {
+                    let after = indices[removed - 1] + 1 - removed;
+                    self.selected = after.min(self.entries.len().saturating_sub(1));
+                    self.sync_marks();
                     self.request();
                 }
             }
             Err(error) => {
-                self.error = Some(format!(
-                    "couldn't move {} to Trash: {error}",
-                    path.display()
-                ));
+                self.error = Some(match paths {
+                    [one] => format!("couldn't move {} to Trash: {error}", one.display()),
+                    many => format!("couldn't move {} files to Trash: {error}", many.len()),
+                });
             }
         }
     }
@@ -834,6 +959,13 @@ mod tests {
 
     fn names(s: &State) -> Vec<&str> {
         s.entries.iter().map(|e| &*e.name).collect()
+    }
+
+    fn marked_names(s: &State) -> Vec<&str> {
+        s.marked
+            .iter()
+            .map(|p| p.file_name().and_then(|n| n.to_str()).unwrap_or_default())
+            .collect()
     }
 
     fn path_named(s: &State, name: &str) -> Arc<Path> {
@@ -1518,7 +1650,7 @@ mod tests {
         s.selected = 1;
         let mut tx = Tx::default();
         s.apply(Action::AskDelete, &mut tx);
-        assert_eq!(s.confirm_delete.as_deref(), Some(&*s.entries[1].path));
+        assert_eq!(s.confirm_delete, Some(vec![s.entries[1].path.clone()]));
     }
 
     #[test]
@@ -1563,7 +1695,7 @@ mod tests {
         let mut tx = Tx::default();
         s.apply(Action::AskDelete, &mut tx);
         let b = path_named(&s, "b.jpg");
-        assert_eq!(s.confirm_delete.as_deref(), Some(&*b));
+        assert_eq!(s.confirm_delete, Some(vec![b.clone()]));
         tmp.file("0.jpg", 1_700_000_099);
         s.apply(Action::Rescan, &mut tx);
         assert_eq!(&*s.entries[s.selected].name, "b.jpg");
@@ -1571,7 +1703,7 @@ mod tests {
         assert!(s.confirm_delete.is_none());
         assert!(s.entries.iter().any(|e| e.path == b), "async trash");
         assert!(tx.cold().is_some(), "trash request queued");
-        s.trash_result(&b, Ok(()));
+        s.trash_result(std::slice::from_ref(&b), Ok(()));
         assert_eq!(names(&s), ["0.jpg", "a.jpg", "c.jpg"]);
         assert_eq!(&*s.entries[s.selected].name, "c.jpg");
     }
@@ -1589,10 +1721,229 @@ mod tests {
         s.apply(Action::AskDelete, &mut tx);
         let b = path_named(&s, "b.jpg");
         s.apply(Action::ConfirmDelete, &mut tx);
-        s.trash_result(&b, Err(TrashError::Failed("locked".into())));
+        s.trash_result(
+            std::slice::from_ref(&b),
+            Err(TrashError::Failed("locked".into())),
+        );
         assert_eq!(names(&s), ["a.jpg", "b.jpg"]);
         let error = s.error.as_deref().expect("error");
         assert!(error.contains("locked"), "{error}");
+    }
+
+    /// The card's own tests, under a `marked` module so `cargo test marked` runs them all.
+    mod marked {
+        use super::*;
+
+        #[test]
+        fn a_ctrl_click_adds_to_the_marked_files() {
+            let tmp = TempDir::new("mark-toggle");
+            tmp.dir("album");
+            tmp.file("a.jpg", 1_700_000_100);
+            tmp.file("b.jpg", 1_700_000_101);
+            tmp.file("c.jpg", 1_700_000_102);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            load(&mut s, tmp.path());
+            assert_eq!(names(&s), ["album", "a.jpg", "b.jpg", "c.jpg"]);
+            let mut tx = Tx::default();
+            s.apply(Action::ToggleMark(1), &mut tx);
+            assert_eq!(s.selected, 1);
+            assert_eq!(s.anchor, 1, "the clicked tile is the new anchor");
+            assert_eq!(marked_names(&s), ["a.jpg"]);
+            s.apply(Action::ToggleMark(3), &mut tx);
+            assert_eq!(
+                marked_names(&s),
+                ["a.jpg", "c.jpg"],
+                "entry order, not click order"
+            );
+            assert_eq!(s.anchor, 3);
+            s.apply(Action::ToggleMark(1), &mut tx);
+            assert_eq!(marked_names(&s), ["c.jpg"], "a second click unmarks");
+            s.apply(Action::ToggleMark(0), &mut tx);
+            assert_eq!(s.selected, 0);
+            assert_eq!(marked_names(&s), ["c.jpg"], "a folder is only selected");
+            assert_eq!(s.anchor, 0);
+        }
+
+        #[test]
+        fn a_shift_click_marks_the_range_from_the_anchor() {
+            let tmp = TempDir::new("mark-range");
+            tmp.dir("album");
+            tmp.file("a.jpg", 1_700_000_100);
+            tmp.file("b.jpg", 1_700_000_101);
+            tmp.file("c.jpg", 1_700_000_102);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            load(&mut s, tmp.path());
+            let mut tx = Tx::default();
+            s.apply(Action::ToggleMark(1), &mut tx);
+            s.apply(Action::MarkTo(3), &mut tx);
+            assert_eq!(marked_names(&s), ["a.jpg", "b.jpg", "c.jpg"]);
+            assert_eq!(s.selected, 3);
+            assert_eq!(s.anchor, 1, "the range still grows from the first click");
+
+            let back = TempDir::new("mark-range-back");
+            back.dir("album");
+            back.file("a.jpg", 1_700_000_100);
+            back.file("b.jpg", 1_700_000_101);
+            back.file("c.jpg", 1_700_000_102);
+            let mut s = State::new(back.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            load(&mut s, back.path());
+            s.apply(Action::ToggleMark(2), &mut tx);
+            s.apply(Action::MarkTo(0), &mut tx);
+            assert_eq!(marked_names(&s), ["a.jpg", "b.jpg"]);
+            assert_eq!(s.selected, 0);
+        }
+
+        #[test]
+        fn mark_all_marks_every_file_and_no_folder() {
+            let tmp = TempDir::new("mark-all");
+            tmp.dir("album");
+            tmp.file("a.jpg", 1_700_000_100);
+            tmp.file("b.jpg", 1_700_000_101);
+            tmp.file("c.mov", 1_700_000_102);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            load(&mut s, tmp.path());
+            let mut tx = Tx::default();
+            s.apply(Action::MarkAll, &mut tx);
+            assert_eq!(marked_names(&s), ["a.jpg", "b.jpg", "c.mov"]);
+            assert_eq!(s.marked.len(), 3, "the folder is never marked");
+        }
+
+        #[test]
+        fn arrows_clear_the_marked_files() {
+            let tmp = TempDir::new("mark-clear");
+            tmp.dir("album");
+            tmp.file("a.jpg", 1_700_000_100);
+            tmp.file("b.jpg", 1_700_000_101);
+            tmp.file("c.jpg", 1_700_000_102);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            load(&mut s, tmp.path());
+            let mut tx = Tx::default();
+            let mark_two = |s: &mut State, tx: &mut Tx| {
+                s.apply(Action::ToggleMark(1), tx);
+                s.apply(Action::ToggleMark(2), tx);
+            };
+            for action in [
+                Action::Select(0),
+                Action::Move(1),
+                Action::Row(1),
+                Action::First,
+                Action::Last,
+                Action::Type("a".into()),
+            ] {
+                mark_two(&mut s, &mut tx);
+                assert_eq!(s.marked.len(), 2, "two marked files before {action:?}");
+                s.apply(action.clone(), &mut tx);
+                assert!(s.marked.is_empty(), "{action:?} clears the marks");
+            }
+        }
+
+        #[test]
+        fn ask_delete_targets_the_marked_files() {
+            let tmp = TempDir::new("mark-ask");
+            tmp.file("a.jpg", 1_700_000_100);
+            tmp.file("b.jpg", 1_700_000_101);
+            tmp.file("c.jpg", 1_700_000_102);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            load(&mut s, tmp.path());
+            let mut tx = Tx::default();
+            s.apply(Action::ToggleMark(0), &mut tx);
+            s.apply(Action::ToggleMark(1), &mut tx);
+            s.apply(Action::ToggleMark(2), &mut tx);
+            s.apply(Action::ToggleMark(2), &mut tx);
+            assert_eq!(s.selected, 2, "the unmarked tile is selected");
+            s.apply(Action::AskDelete, &mut tx);
+            let a = path_named(&s, "a.jpg");
+            let b = path_named(&s, "b.jpg");
+            assert_eq!(
+                s.confirm_delete,
+                Some(vec![a, b]),
+                "the dialog lists the marked files, not the selected one"
+            );
+        }
+
+        #[test]
+        fn confirm_delete_trashes_the_marked_files_in_one_request() {
+            let tmp = TempDir::new("mark-confirm");
+            tmp.file("a.jpg", 1_700_000_100);
+            tmp.file("b.jpg", 1_700_000_101);
+            tmp.file("c.jpg", 1_700_000_102);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            load(&mut s, tmp.path());
+            let mut tx = Tx::default();
+            s.apply(Action::ToggleMark(0), &mut tx);
+            s.apply(Action::ToggleMark(1), &mut tx);
+            s.apply(Action::AskDelete, &mut tx);
+            let a = path_named(&s, "a.jpg");
+            let b = path_named(&s, "b.jpg");
+            s.apply(Action::ConfirmDelete, &mut tx);
+            assert!(s.confirm_delete.is_none());
+            assert_eq!(names(&s), ["a.jpg", "b.jpg", "c.jpg"], "async trash");
+            assert!(tx.cold().is_some(), "trash request queued");
+            s.trash_result(&[a, b], Ok(()));
+            assert_eq!(names(&s), ["c.jpg"]);
+            assert_eq!(s.selected, 0, "the entry after the last one removed");
+            assert!(s.marked.is_empty(), "trashed files are no longer marked");
+        }
+
+        #[test]
+        fn rescan_keeps_marked_files_that_are_still_listed() {
+            let tmp = TempDir::new("mark-rescan");
+            let a = tmp.file("a.jpg", 1_700_000_100);
+            let c = tmp.file("c.jpg", 1_700_000_102);
+            tmp.file("b.jpg", 1_700_000_101);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            load(&mut s, tmp.path());
+            let mut tx = Tx::default();
+            s.apply(Action::ToggleMark(0), &mut tx);
+            s.apply(Action::ToggleMark(2), &mut tx);
+            s.apply(Action::AskDelete, &mut tx);
+            assert_eq!(marked_names(&s), ["a.jpg", "c.jpg"]);
+            fs::remove_file(&c).expect("remove");
+            s.apply(Action::Rescan, &mut tx);
+            assert_eq!(names(&s), ["a.jpg", "b.jpg"]);
+            assert_eq!(marked_names(&s), ["a.jpg"], "the listed mark survives");
+            assert_eq!(
+                s.confirm_delete,
+                Some(vec![path_named(&s, "a.jpg")]),
+                "the dialog keeps the listed file"
+            );
+            fs::remove_file(&a).expect("remove");
+            s.apply(Action::Rescan, &mut tx);
+            assert!(s.confirm_delete.is_none(), "no listed file is left");
+            assert!(s.marked.is_empty());
+        }
+
+        #[test]
+        fn the_viewer_ignores_marked_files() {
+            let tmp = TempDir::new("mark-viewer");
+            tmp.file("a.jpg", 1_700_000_100);
+            tmp.file("b.jpg", 1_700_000_101);
+            tmp.file("c.jpg", 1_700_000_102);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            load(&mut s, tmp.path());
+            let mut tx = Tx::default();
+            s.apply(Action::ToggleMark(0), &mut tx);
+            s.apply(Action::ToggleMark(2), &mut tx);
+            assert_eq!(marked_names(&s), ["a.jpg", "c.jpg"]);
+            s.apply(Action::Open, &mut tx);
+            assert_eq!(s.screen, Screen::Viewer);
+            s.apply(Action::AskDelete, &mut tx);
+            let c = path_named(&s, "c.jpg");
+            assert_eq!(
+                s.confirm_delete,
+                Some(vec![c]),
+                "the viewer asks about its own photo only"
+            );
+        }
     }
 
     #[test]
