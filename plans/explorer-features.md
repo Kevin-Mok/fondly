@@ -884,7 +884,7 @@ Tick a card only after its done-check passed, its diff was read and the branch w
   Forward muted at the start
 - [x] type-ahead `fddce2c`, `6 passed`, full suite 209 + 39
 - [x] sort-options `bb4c671`, `6 passed`, full suite 215 + 39
-- [ ] multi-select
+- [x] multi-select `3d770e0`, `11 passed`, full suite 226 + 39
 - [ ] context-menu
 - [ ] status-bar
 - [ ] explorer-docs
