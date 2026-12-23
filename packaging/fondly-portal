@@ -1,0 +1,471 @@
+#!/usr/bin/python3
+"""Fondly's xdg-desktop-portal FileChooser backend.
+
+xdg-desktop-portal starts this service when an app opens an Open or Save
+dialog. The service runs `fondly --pick` for the window and reads the choice
+from a result file, so Fondly's log lines cannot corrupt it. When Fondly is
+missing or exits non-zero without a result, the same call goes to the GTK
+backend, which is the old dialog.
+
+Only dbus-python and GLib are used, so Fondly gains no D-Bus or async
+dependency and a picker crash cannot take this service down.
+"""
+
+from __future__ import annotations
+
+import mimetypes
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import dbus
+import dbus.mainloop.glib  # noqa: F401 - pulls in the GLib main loop integration
+import dbus.service
+from gi.repository import GLib
+
+BUS_NAME = "org.freedesktop.impl.portal.desktop.fondly"
+GTK_BUS_NAME = "org.freedesktop.impl.portal.desktop.gtk"
+OBJECT_PATH = "/org/freedesktop/portal/desktop"
+FILE_CHOOSER_IFACE = "org.freedesktop.impl.portal.FileChooser"
+REQUEST_IFACE = "org.freedesktop.impl.portal.Request"
+
+ACCEPTED = 0
+CANCELLED = 1
+FAILED = 2
+
+METHOD_MODES = {"OpenFile": "open", "SaveFile": "save", "SaveFiles": "dir"}
+
+mimetypes.init()
+
+
+def fondly_binary():
+    return os.environ.get("FONDLY_BIN") or str(Path.home() / ".local" / "bin" / "fondly")
+
+
+def decode_path(value):
+    """Read a NUL-terminated path from a portal byte array."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return str(value) or None
+    raw = bytes(bytearray(int(item) for item in value)).split(b"\0", 1)[0]
+    text = raw.decode("utf-8", "surrogateescape")
+    return text or None
+
+
+def strip_mnemonic(label):
+    return str(label).replace("_", "")
+
+
+def mime_globs(mime_type):
+    """Globs for a portal MIME rule; an unknown type matches everything."""
+    mime_type = str(mime_type)
+    if mime_type.endswith("/*"):
+        prefix = mime_type[:-1]
+        extensions = sorted(
+            extension
+            for extension, guessed in mimetypes.types_map.items()
+            if guessed.startswith(prefix)
+        )
+    else:
+        extensions = sorted(mimetypes.guess_all_extensions(mime_type))
+    if not extensions:
+        return ["*"]
+    return ["*" + extension for extension in extensions]
+
+
+def filter_argument(label, rules):
+    """Build the `LABEL<TAB>GLOB;GLOB` argument Fondly expects."""
+    globs = []
+    for rule in rules or []:
+        kind, pattern = rule
+        if int(kind) == 1:
+            globs.extend(mime_globs(pattern))
+        else:
+            globs.append(str(pattern))
+    if not globs:
+        globs.append("*")
+    return "{}\t{}".format(str(label), ";".join(globs))
+
+
+def build_picker_arguments(method, options):
+    """The `fondly --pick` arguments for one portal method call."""
+    if method == "SaveFiles" or options.get("directory"):
+        mode = "dir"
+    else:
+        mode = METHOD_MODES[method]
+    arguments = ["--pick", mode]
+
+    accept_label = options.get("accept_label")
+    if accept_label:
+        arguments += ["--accept", strip_mnemonic(accept_label)]
+
+    if options.get("multiple"):
+        arguments.append("--multiple")
+
+    folder = None
+    name = None
+    current_file = decode_path(options.get("current_file"))
+    current_folder = decode_path(options.get("current_folder"))
+    if current_file:
+        parent = os.path.dirname(current_file)
+        folder = parent or None
+        name = os.path.basename(current_file) or None
+    elif current_folder:
+        folder = current_folder
+    current_name = options.get("current_name")
+    if current_name:
+        name = str(current_name)
+
+    if folder:
+        arguments += ["--dir", str(folder)]
+    if name:
+        arguments += ["--name", str(name)]
+
+    for entry in options.get("filters") or []:
+        label, rules = entry
+        arguments += ["--filter", filter_argument(label, rules)]
+
+    current_filter = options.get("current_filter")
+    if current_filter is not None:
+        arguments += ["--filter-index", str(int(current_filter))]
+
+    return arguments
+
+
+def read_result(result_path):
+    """Parse the result file: filter index or '-', newline, then NUL-ended paths."""
+    raw = Path(result_path).read_bytes()
+    first, _, rest = raw.partition(b"\n")
+    index_text = first.decode("utf-8", "surrogateescape").strip()
+    filter_index = None if index_text in ("", "-") else int(index_text)
+    paths = []
+    for chunk in rest.split(b"\0"):
+        if chunk:
+            paths.append(chunk.decode("utf-8", "surrogateescape"))
+    return filter_index, paths
+
+
+def unique_target(folder, name):
+    """Join a name to a folder, adding ` (1)`, ` (2)` when the name is taken."""
+    candidate = os.path.join(str(folder), str(name))
+    if not os.path.exists(candidate):
+        return candidate
+    stem, extension = os.path.splitext(str(name))
+    counter = 1
+    while True:
+        candidate = os.path.join(str(folder), "{} ({}){}".format(stem, counter, extension))
+        if not os.path.exists(candidate):
+            return candidate
+        counter += 1
+
+
+class PickerRequest(dbus.service.Object):
+    """The Request object at the portal handle, so `Close` can end the pick."""
+
+    def __init__(self, connection, path, on_close):
+        super().__init__(connection, path)
+        self.pick_path = path
+        self._on_close = on_close
+
+    @dbus.service.method(REQUEST_IFACE, in_signature="", out_signature="")
+    def Close(self):
+        self._on_close()
+
+    def remove(self):
+        try:
+            self.remove_from_connection()
+        except Exception:
+            pass
+
+
+class PickTask:
+    """One portal request, from argument building to the reply."""
+
+    def __init__(
+        self, chooser, method, handle, app_id, parent_window, title, options,
+        reply_callback,
+    ):
+        self._chooser = chooser
+        self._method = method
+        self._handle = str(handle)
+        self._app_id = str(app_id)
+        self._parent_window = str(parent_window)
+        self._title = str(title)
+        self._options = options
+        self._reply_callback = reply_callback
+        self._temporary = tempfile.TemporaryDirectory(prefix="fondly-pick-")
+        self._result_path = os.path.join(self._temporary.name, "result")
+        self._process = None
+        self._timer = 0
+        self._closed = False
+        self._falling_back = False
+        self._done = False
+        self._request = None
+        try:
+            self._request = PickerRequest(chooser.bus, self._handle, self._close)
+        except Exception as exc:
+            print(
+                "fondly-portal: cannot export Request at {}: {}".format(
+                    self._handle, exc
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+        self._run()
+
+    # -- running the picker -----------------------------------------
+
+    def _run(self):
+        binary = self._chooser.picker()
+        arguments = build_picker_arguments(self._method, self._options)
+        command = [str(binary), *arguments, "--out", self._result_path]
+        if not os.access(str(binary), os.X_OK):
+            self._fallback("{} is missing or not executable".format(binary))
+            return
+        try:
+            self._process = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL
+            )
+        except OSError as exc:
+            self._fallback("could not run {}: {}".format(binary, exc))
+            return
+        self._timer = GLib.timeout_add(100, self._poll)
+
+    def _poll(self):
+        if self._done:
+            return False
+        code = self._process.poll() if self._process is not None else None
+        if code is None:
+            return True
+        self._timer = 0
+        if os.path.exists(self._result_path):
+            try:
+                filter_index, paths = read_result(self._result_path)
+            except (OSError, ValueError) as exc:
+                print(
+                    "fondly-portal: unreadable result file: {}".format(exc),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._respond(FAILED, {})
+                return False
+            self._accept(filter_index, paths)
+            return False
+        if self._closed:
+            self._respond(CANCELLED, {})
+        elif code == 0:
+            self._respond(CANCELLED, {})
+        else:
+            self._fallback("fondly exited {} without a result".format(code))
+        return False
+
+    def _accept(self, filter_index, paths):
+        if self._method == "SaveFiles":
+            folder = paths[0] if paths else None
+            names = [
+                decode_path(item) for item in (self._options.get("files") or [])
+            ]
+            paths = (
+                [unique_target(folder, name) for name in names if name]
+                if folder
+                else []
+            )
+        results = {
+            "uris": dbus.Array(
+                [Path(os.path.abspath(path)).as_uri() for path in paths],
+                signature="s",
+            )
+        }
+        filter_result = self._filter_result(filter_index)
+        if filter_result is not None:
+            results["current_filter"] = filter_result
+        choices = self._options.get("choices")
+        if choices is not None:
+            results["choices"] = dbus.Array(
+                [
+                    dbus.Struct((str(pair[0]), str(pair[1])), signature="ss")
+                    for pair in choices
+                ],
+                signature="(ss)",
+            )
+        if self._method == "OpenFile":
+            results["writable"] = dbus.Boolean(True)
+        self._respond(ACCEPTED, results)
+
+    def _filter_result(self, index):
+        filters = self._options.get("filters")
+        if index is None or not filters or index < 0 or index >= len(filters):
+            return None
+        label, rules = filters[index]
+        rule_values = dbus.Array(
+            [
+                dbus.Struct(
+                    (dbus.UInt32(int(kind)), str(pattern)), signature="us"
+                )
+                for kind, pattern in (rules or [])
+            ],
+            signature="(us)",
+        )
+        return dbus.Struct((str(label), rule_values), signature="sa(us)")
+
+    # -- finishing --------------------------------------------------
+
+    def _respond(self, response, results):
+        if self._done:
+            return
+        self._finish()
+        try:
+            self._reply_callback(
+                dbus.UInt32(response), dbus.Dictionary(results, signature="sv")
+            )
+        except Exception as exc:
+            print(
+                "fondly-portal: reply failed: {}".format(exc),
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _finish(self):
+        if self._done:
+            return
+        self._done = True
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._timer = 0
+        if self._request is not None:
+            self._request.remove()
+            self._request = None
+        try:
+            self._temporary.cleanup()
+        except Exception:
+            pass
+
+    # -- Close ------------------------------------------------------
+
+    def _close(self):
+        if self._done or self._closed:
+            return
+        self._closed = True
+        if self._process is not None and self._process.poll() is None:
+            self._process.terminate()
+            GLib.timeout_add(1000, self._kill)
+        elif self._falling_back:
+            self._forward_close()
+        else:
+            self._respond(CANCELLED, {})
+
+    def _kill(self):
+        if self._process is not None and self._process.poll() is None:
+            self._process.kill()
+        return False
+
+    def _forward_close(self):
+        try:
+            proxy = self._chooser.bus.get_object(GTK_BUS_NAME, self._handle)
+            dbus.Interface(proxy, REQUEST_IFACE).Close(
+                reply_handler=lambda: None,
+                error_handler=lambda error: None,
+                timeout=-1,
+            )
+        except Exception:
+            pass
+
+    # -- gtk fallback -----------------------------------------------
+
+    def _fallback(self, reason):
+        self._falling_back = True
+        print(
+            "fondly-portal: {}; forwarding to {}".format(reason, GTK_BUS_NAME),
+            file=sys.stderr,
+            flush=True,
+        )
+        try:
+            proxy = self._chooser.bus.get_object(GTK_BUS_NAME, OBJECT_PATH)
+            forward = getattr(dbus.Interface(proxy, FILE_CHOOSER_IFACE), self._method)
+            forward(
+                self._handle,
+                self._app_id,
+                self._parent_window,
+                self._title,
+                dbus.Dictionary(self._options, signature="sv"),
+                reply_handler=self._forward_reply,
+                error_handler=self._forward_error,
+                timeout=-1,
+            )
+        except Exception as exc:
+            self._forward_error(exc)
+
+    def _forward_reply(self, response, results):
+        self._respond(int(response), results if isinstance(results, dict) else {})
+
+    def _forward_error(self, error):
+        print(
+            "fondly-portal: the gtk backend failed: {}".format(error),
+            file=sys.stderr,
+            flush=True,
+        )
+        self._respond(FAILED, {})
+
+
+class FileChooser(dbus.service.Object):
+    """The FileChooser interface, answering one pick per method call."""
+
+    def __init__(self, bus, bus_name, picker=None):
+        super().__init__(bus_name=bus_name, object_path=OBJECT_PATH)
+        self.bus = bus
+        self.picker = picker or fondly_binary
+
+    def _start(self, method, handle, app_id, parent_window, title, options, reply_callback, error_callback):
+        PickTask(
+            self,
+            method,
+            handle,
+            app_id,
+            parent_window,
+            title,
+            options,
+            reply_callback,
+        )
+
+    @dbus.service.method(
+        FILE_CHOOSER_IFACE,
+        in_signature="osssa{sv}",
+        out_signature="ua{sv}",
+        async_callbacks=("reply_callback", "error_callback"),
+    )
+    def OpenFile(self, handle, app_id, parent_window, title, options, reply_callback, error_callback):
+        self._start("OpenFile", handle, app_id, parent_window, title, options, reply_callback, error_callback)
+
+    @dbus.service.method(
+        FILE_CHOOSER_IFACE,
+        in_signature="osssa{sv}",
+        out_signature="ua{sv}",
+        async_callbacks=("reply_callback", "error_callback"),
+    )
+    def SaveFile(self, handle, app_id, parent_window, title, options, reply_callback, error_callback):
+        self._start("SaveFile", handle, app_id, parent_window, title, options, reply_callback, error_callback)
+
+    @dbus.service.method(
+        FILE_CHOOSER_IFACE,
+        in_signature="osssa{sv}",
+        out_signature="ua{sv}",
+        async_callbacks=("reply_callback", "error_callback"),
+    )
+    def SaveFiles(self, handle, app_id, parent_window, title, options, reply_callback, error_callback):
+        self._start("SaveFiles", handle, app_id, parent_window, title, options, reply_callback, error_callback)
+
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    bus_name = dbus.service.BusName(BUS_NAME, bus)
+    FileChooser(bus, bus_name)
+    GLib.MainLoop().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
