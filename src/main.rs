@@ -7,7 +7,7 @@ use fondly::keys;
 use fondly::loader::{self, Loader, Outcome};
 use fondly::state::State;
 use fondly::thumbs;
-use fondly::types::{Action, Entry, Kind, Screen, Slot, Sort, Want};
+use fondly::types::{Action, Entry, Kind, Screen, Slot, Sort, Tier, Want};
 use fondly::ui::{grid, theme, viewer};
 use fondly::zoom::{self, View};
 use rune::{App, AppHandle, AppSpec, Color, Cx, El, Tx, col, el, row, spacer, text};
@@ -430,6 +430,11 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
+/// The generated album folders the folder scenes draw: four albums of photos and one with none.
+fn albums() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/albums")
+}
+
 /// The two made-up bookmarks every scene shows, so no snapshot ever shows the user's own.
 fn scene_bookmarks() -> Vec<(String, PathBuf)> {
     let base = fixtures();
@@ -452,10 +457,11 @@ fn empty_scene_dir() -> PathBuf {
 }
 
 fn fill_from_disk(s: &mut State, dir: PathBuf) {
-    let (subdirs, entries) = fsmodel::list(&dir, s.sort).expect("the fixtures folder is readable");
+    let (folders, files) =
+        fsmodel::list_full(&dir, s.sort).expect("the fixtures folder is readable");
+    s.subdirs = folders.iter().map(|e| e.path.to_path_buf()).collect();
+    s.entries = fsmodel::shown_entries(s.show_folders, folders, files);
     s.dir = dir;
-    s.subdirs = subdirs;
-    s.entries = entries;
     s.bookmarks = scene_bookmarks();
     s.selected = 0;
     s.screen = Screen::Grid;
@@ -472,7 +478,22 @@ fn decode_fixture(path: &Path, kind: Kind, side: u32) -> Slot {
             .map_err(|error| error.to_string())
             .and_then(|bytes| thumbs::decode(path, &bytes, side)),
         Kind::Video => thumbs::video_frame(path, side),
-        Kind::Folder => Err("No photos".to_string()),
+        // The loader raises every thumbnail tier to XLarge and caps a mosaic at 1024, so a folder
+        // tile is at least 512 px even when the grid asks for a 256 px slot.
+        Kind::Folder => {
+            let side = side.clamp(Tier::XLarge as u32, 1024);
+            loader::folder_thumbnail(
+                path,
+                side,
+                &|_: &Path, _: i64, _: Tier| None,
+                // Fixtures are tiny, so reading a whole sample here is safe; the app never does.
+                &|sample: &Path| {
+                    std::fs::read(sample)
+                        .ok()
+                        .and_then(|bytes| thumbs::decode(sample, &bytes, side).ok())
+                },
+            )
+        }
     };
     match decoded {
         Ok((w, h, rgba)) => Slot::Ready(rune::Pixels::from_rgba(w, h, rgba)),
@@ -583,6 +604,26 @@ fn scene_empty(s: &mut State) {
     s.slots.clear();
 }
 
+fn scene_grid_folders(s: &mut State) {
+    fill_from_disk(s, albums());
+    let want = zoom::want_for(s.cell, s.scale);
+    preload_scene(s, want);
+}
+
+fn scene_grid_folders_hidden(s: &mut State) {
+    scene_grid_folders(s);
+    s.show_folders = false;
+    let (folders, files) =
+        fsmodel::list_full(&s.dir, s.sort).expect("the albums folder is readable");
+    s.subdirs = folders.iter().map(|e| e.path.to_path_buf()).collect();
+    s.entries = fsmodel::shown_entries(false, folders, files);
+    s.selected = 0;
+    // A hidden folder tile keeps no mosaic, so drop the slots the folders left behind.
+    let shown = &s.entries;
+    s.slots
+        .retain(|(path, _), _| shown.iter().any(|entry| &entry.path == path));
+}
+
 type Scene = (&'static str, fn(&mut State));
 
 static SCENES: &[Scene] = &[
@@ -592,6 +633,8 @@ static SCENES: &[Scene] = &[
     ("viewer-zoomed", scene_viewer_zoomed),
     ("confirm-delete", scene_confirm_delete),
     ("empty", scene_empty),
+    ("grid-folders", scene_grid_folders),
+    ("grid-folders-hidden", scene_grid_folders_hidden),
 ];
 
 fn scenes() -> &'static [Scene] {
@@ -719,12 +762,82 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_kind_scene_slot_says_no_photos() {
-        let slot = decode_fixture(Path::new("/tmp/album"), Kind::Folder, 512);
+    fn albums_fixture_has_four_folders_and_no_loose_photos() {
+        let (folders, loose) = fsmodel::list_full(&albums(), Sort::DateDesc).unwrap();
+        assert!(
+            loose.is_empty(),
+            "albums has no loose photos: {:?}",
+            loose.iter().map(|e| &*e.name).collect::<Vec<_>>()
+        );
+        // Four albums hold photos and `none` is the fifth, with none to lend.
+        let mut with_photos = Vec::new();
+        for folder in &folders {
+            let (_, photos) = fsmodel::list_full(&folder.path, Sort::DateDesc).unwrap();
+            if !photos.is_empty() {
+                with_photos.push((folder.name.to_string(), photos.len()));
+            }
+        }
+        assert_eq!(
+            with_photos,
+            [
+                ("five".to_string(), 5),
+                ("one".to_string(), 1),
+                ("pair".to_string(), 2),
+                ("trio".to_string(), 3),
+            ]
+        );
+        assert_eq!(folders.len(), 5);
+    }
+
+    #[test]
+    fn albums_none_lists_no_photos() {
+        let dir = albums().join("none");
+        let image = loader::folder_thumbnail(&dir, 512, &|_, _, _| None, &|_| None);
+        assert_eq!(image, Err("No photos".to_string()));
+        let slot = decode_fixture(&dir, Kind::Folder, 512);
         let Slot::Failed(why) = slot else {
-            panic!("a folder is not a photo");
+            panic!("a folder with no photos is not a tile image");
         };
         assert_eq!(&*why, "No photos");
+    }
+
+    #[test]
+    fn albums_folder_scene_composes_mosaics() {
+        let mut state = State::new(std::env::temp_dir());
+        scene_grid_folders(&mut state);
+        assert_eq!(state.screen, Screen::Grid);
+        assert_eq!(state.dir, albums());
+        let want = zoom::want_for(state.cell, state.scale);
+        let folders: Vec<&Entry> = state
+            .entries
+            .iter()
+            .filter(|e| e.kind == Kind::Folder)
+            .collect();
+        assert_eq!(folders.len(), 5, "five album tiles lead the grid");
+        for entry in folders {
+            match state.slots.get(&(entry.path.clone(), want)) {
+                Some(Slot::Ready(pixels)) => {
+                    assert_eq!(pixels.size(), (512, 512), "{} is a mosaic", entry.name);
+                }
+                Some(Slot::Failed(why)) => {
+                    // The empty album is the only tile with no photos to show.
+                    assert_eq!(&*entry.name, "none");
+                    assert_eq!(&**why, "No photos");
+                }
+                None => panic!("{} has no slot", entry.name),
+            }
+        }
+    }
+
+    #[test]
+    fn albums_hidden_scene_shows_no_folders() {
+        let mut state = State::new(std::env::temp_dir());
+        scene_grid_folders_hidden(&mut state);
+        assert_eq!(state.dir, albums());
+        assert!(!state.show_folders);
+        assert!(state.entries.iter().all(|e| e.kind != Kind::Folder));
+        // The albums folder holds nothing but folders, so hiding them leaves an empty grid.
+        assert!(state.entries.is_empty());
     }
 
     #[test]
@@ -827,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn scenes_are_the_six_the_plan_names() {
+    fn scenes_are_the_names_the_plan_lists() {
         let names: Vec<&str> = scenes().iter().map(|(name, _)| *name).collect();
         assert_eq!(
             names,
@@ -837,7 +950,9 @@ mod tests {
                 "viewer",
                 "viewer-zoomed",
                 "confirm-delete",
-                "empty"
+                "empty",
+                "grid-folders",
+                "grid-folders-hidden"
             ]
         );
     }
