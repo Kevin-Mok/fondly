@@ -6,7 +6,7 @@
 use crate::state::State;
 use crate::types::{Action, Entry, Kind, Slot, SlotKey, Sort, Want};
 use crate::ui::{sidebar, theme};
-use crate::zoom::{MIN_CELL, want_for};
+use crate::zoom::want_for;
 use rune::tok::type_;
 use rune::{Cx, Drag, El, ScrollSpec, Shape, SurfaceFit, Tx, VisibleRows, col, el, row, text};
 use std::borrow::Cow;
@@ -21,6 +21,10 @@ const BADGE: f32 = 40.0;
 const SLIDER_W: f32 = 120.0;
 /// The zoom slider's thumb diameter, in points.
 const THUMB: f32 = 10.0;
+/// The slider snaps to this many columns, from 1 tile across to 10 tiles across.
+const SLIDER_MAX_COLS: usize = 10;
+/// The smallest cell the slider may pick while it reaches ten columns.
+const SLIDER_MIN_CELL: f32 = 24.0;
 
 /// The longest side a slot was made for, so tiers and full-size reads compare directly.
 fn slot_px(want: Want) -> u32 {
@@ -95,6 +99,21 @@ fn cols_for(grid_w: f32, cell: f32) -> usize {
     }
     let cols = ((grid_w + theme::GAP) / (cell + theme::GAP)).floor();
     (cols as usize).max(1)
+}
+
+/// The cell side that puts `cols` tiles across `grid_w`. The slider reaches all ten stops even
+/// when that means a cell below `MIN_CELL`, so keep its own smaller floor.
+fn cell_for_cols(grid_w: f32, cols: usize) -> f32 {
+    let grid_w = grid_w.max(SLIDER_MIN_CELL);
+    let cols = cols.clamp(1, SLIDER_MAX_COLS) as f32;
+    let cell = ((grid_w + theme::GAP) / cols - theme::GAP).floor();
+    cell.clamp(SLIDER_MIN_CELL, grid_w)
+}
+
+/// The slider position for a grid: 1 tile across is 0.0 and 10 tiles across is 1.0.
+fn slider_frac(grid_w: f32, cell: f32) -> f32 {
+    let cols = cols_for(grid_w.max(1.0), cell).clamp(1, SLIDER_MAX_COLS);
+    (cols - 1) as f32 / (SLIDER_MAX_COLS - 1) as f32
 }
 
 /// The grid's width: the laid-out one, or before the first layout the one it is about to get, so
@@ -391,10 +410,10 @@ fn sort_button(key: &'static str, sort: Sort, active: bool) -> El {
         }))
 }
 
-/// The zoom slider: a track with a thumb at the current cell size. A drag sets the cell.
+/// The zoom slider: a track with a thumb snapped to the column count. A drag picks the nearest
+/// of 1..=10 tiles across, so the grid lands on a predictable width per row.
 fn zoom_slider(s: &State, grid_w: f32) -> El {
-    let max = grid_w.max(MIN_CELL);
-    let frac = ((s.cell - MIN_CELL) / (max - MIN_CELL).max(1.0)).clamp(0.0, 1.0);
+    let frac = slider_frac(grid_w, s.cell);
     col()
         .key("zoom-slider")
         .w(SLIDER_W)
@@ -407,9 +426,9 @@ fn zoom_slider(s: &State, grid_w: f32) -> El {
             if drag.w <= 0.0 {
                 return;
             }
-            let max = s.grid_w.max(MIN_CELL);
             let frac = (drag.x / drag.w).clamp(0.0, 1.0);
-            let cell = (MIN_CELL + frac * (max - MIN_CELL)).clamp(MIN_CELL, max);
+            let cols = 1 + (frac * (SLIDER_MAX_COLS - 1) as f32).round() as usize;
+            let cell = cell_for_cols(s.grid_w, cols);
             if (cell - s.cell).abs() > 0.5 {
                 s.cell = cell;
                 s.request();
@@ -730,6 +749,55 @@ mod tests {
         assert_eq!(cols_for(424.0, 200.0), 2);
         assert_eq!(cols_for(636.0, 200.0), 3);
         assert_eq!(cols_for(0.0, 200.0), 1);
+    }
+
+    #[test]
+    fn slider_cell_sizes_round_trip_their_column_count() {
+        let grid_w = 1_136.0;
+        for cols in 1..=SLIDER_MAX_COLS {
+            let cell = cell_for_cols(grid_w, cols);
+            assert_eq!(cols_for(grid_w, cell), cols, "cols {cols}, cell {cell}");
+            assert!((slider_frac(grid_w, cell) - (cols - 1) as f32 / 9.0).abs() < 0.001);
+        }
+        // A narrow grid cannot fit ten columns even at the smallest cell.
+        assert_eq!(cell_for_cols(300.0, SLIDER_MAX_COLS), SLIDER_MIN_CELL);
+        assert_eq!(cols_for(300.0, SLIDER_MIN_CELL), 8);
+    }
+
+    /// Presses on `key` and moves the pointer to `to_x`, as a slider drag.
+    fn drag_to(rt: &mut Runtime<State>, key: &str, to_frac: f32) {
+        let ([x, y, w, h], _) = rt.presented(key).expect("slider");
+        let y = y + h * 0.5;
+        let start = x + 2.0;
+        let end = x + w * to_frac;
+        rt.pointer_move(start, y);
+        rt.pointer_down(start, y);
+        rt.frame(1.0 / 60.0);
+        for k in 1..=6 {
+            let f = k as f32 / 6.0;
+            rt.pointer_move(start + (end - start) * f, y);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(end, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn dragging_the_slider_snaps_to_whole_columns() {
+        let mut rt = settle(20);
+        drag_to(&mut rt, "zoom-slider", 1.0);
+        assert_eq!(rt.state.cols, SLIDER_MAX_COLS, "cell {}", rt.state.cell);
+        assert_eq!(cols_for(rt.state.grid_w, rt.state.cell), SLIDER_MAX_COLS);
+        drag_to(&mut rt, "zoom-slider", 0.0);
+        assert_eq!(rt.state.cols, 1);
+        assert!(
+            (rt.state.cell - rt.state.grid_w).abs() < 1.0,
+            "cell {}",
+            rt.state.cell
+        );
+        // A drag landing mid-track rounds to the nearest of the ten stops.
+        drag_to(&mut rt, "zoom-slider", 0.55);
+        assert_eq!(rt.state.cols, 6, "cell {}", rt.state.cell);
     }
 
     /// Mounts `count` entries and lays out a stable first frame.
