@@ -2,7 +2,9 @@
 
 A native dark photo browser and viewer for Linux X11. Fondly shows one folder
 at a time as a thumbnail grid, then opens a photo full screen with previous,
-next, zoom, rotation, full screen and delete-to-Trash.
+next, zoom, rotation, full screen and delete-to-Trash. Every file type is
+listed, and Fondly can also act as the system file picker for apps such as
+Chrome.
 
 This is an early build. It is developed against the design, contract and
 budgets in [`plans/fondly.md`](plans/fondly.md); that plan is the reference for
@@ -13,7 +15,8 @@ scope and performance targets. The targets have not been measured on the finishe
 - **Grid of the current folder.** Square tiles show the real preview of each
   image or video, never a generic file icon. The tile size can grow until one
   photo fills the grid. Filenames are middle-truncated and hidden on very small
-  tiles.
+  tiles. Every other file type is a tile too, drawn plain with its extension in
+  large text, and it sorts among the photos.
 - **Folder tiles.** Subfolders lead the grid in name order, each a square tile
   filled edge to edge with a mosaic of up to five photos from the folder, or
   from its first subfolder when it has none of its own. A small folder badge
@@ -48,10 +51,11 @@ scope and performance targets. The targets have not been measured on the finishe
 - **Real previews, cached ahead.** Previews are stored in the shared freedesktop
   thumbnail cache, so file managers that use the same cache can reuse them.
   Photos are not held up by slow video thumbnail work.
-- **Careful with your files.** Fondly never writes inside a photo folder. The
-  only allowed change is moving a file to Trash after you confirm in the app.
-  Rotation changes the view only; it does not save a rotated file. Fondly never
-  moves a folder to Trash.
+- **Careful with your files.** Fondly writes in a folder only when you create a
+  file or folder, or confirm a move to Trash. It never overwrites a file. The
+  app that asked for a Save writes that file, not Fondly. Rotation changes the
+  view only; it does not save a rotated file. Fondly never moves a folder to
+  Trash.
 
 ## Usage
 
@@ -78,6 +82,8 @@ A bad path prints an error and exits with status 2.
 | `Ctrl+Shift+F` | Show or hide folder tiles | — |
 | Letters | Select the first name that starts with them | — |
 | `Ctrl+A` | Mark every file | — |
+| `Ctrl+N`, `Ctrl+Shift+N` | Create a new file, or a new folder | — |
+| `Ctrl+H` | Show or hide hidden files | — |
 | `Ctrl`+click, `Shift`+click | Mark or unmark one file, mark a range | — |
 | Right-click | Open the menu for that tile | — |
 | `1`, `R`, `Shift+R` | — | 100%, rotate right, rotate left |
@@ -128,7 +134,81 @@ and video types listed in `packaging/fondly.desktop`, run the `xdg-mime default`
 command that the installer prints. That step is optional.
 
 To uninstall, delete the installed `fondly` binary and `fondly.desktop` file.
-Nothing else on the system is changed.
+Nothing else on the system is changed, apart from the optional file picker
+files described below.
+
+### System file picker
+
+Fondly can replace the GTK Open and Save dialogs that apps such as Chrome,
+Electron apps and snaps show, so a pick opens as a floating Fondly window and
+the chosen path is returned to the app. Every file type is listed and can be
+created, and several files can be picked when the app asks for more than one.
+Chrome and other apps fall back to the old GTK dialog when Fondly is missing or
+crashes.
+
+```sh
+./scripts/install.sh --portal
+```
+
+The installer copies the D-Bus bridge to `$HOME/.local/bin/fondly-portal`, mode
+0755, and writes the D-Bus service file
+`$HOME/.local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.fondly.service`.
+It never runs `sudo`. The portal description belongs to root, so it prints the
+one root command, with your checkout's path filled in:
+
+```sh
+sudo install -m 0644 /path/to/fondly/packaging/fondly.portal \
+  /usr/share/xdg-desktop-portal/portals/fondly.portal
+```
+
+Then name Fondly for `FileChooser` in
+`~/.config/xdg-desktop-portal/i3-portals.conf`, keeping `gtk` as the default
+for everything else:
+
+```ini
+[preferred]
+default=gtk
+org.freedesktop.impl.portal.FileChooser=fondly;gtk
+```
+
+Finally reload i3 and restart the portal once:
+
+```sh
+i3-msg reload
+systemctl --user restart xdg-desktop-portal
+```
+
+Without the flag, `./scripts/install.sh` changes nothing about the file picker.
+The portal description and the service template are in `packaging/`.
+
+In the picker, `Ctrl+N` creates a file, `Ctrl+Shift+N` creates a folder, and
+`Ctrl+H` shows or hides hidden files. `Space` previews a photo, `Enter` accepts
+a file or enters a folder, and `Esc` cancels; the bottom bar holds the name
+field in a Save, the filter button, Cancel and the accept button. Delete is
+disabled in the picker. The picker starts as a list with thumbnails on, while
+the normal window starts in the grid, and each remembers its last view.
+
+Fondly cannot cover apps that draw their own dialog. GIMP 2.10 links GTK2 and
+calls `gtk_file_chooser_dialog_new` directly, so it never asks the portal and
+keeps its own dialog. Print and app-chooser dialogs are not covered either.
+
+To undo, delete the config and its source in your dotfiles, then restart the
+portal; the GTK dialog returns at once:
+
+```sh
+rm -f ~/.config/xdg-desktop-portal/i3-portals.conf
+systemctl --user restart xdg-desktop-portal
+```
+
+Also remove the files the installer added, if Fondly itself should go:
+
+```sh
+rm -f ~/.local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.fondly.service
+rm -f ~/.local/bin/fondly-portal
+sudo rm -f /usr/share/xdg-desktop-portal/portals/fondly.portal
+```
+
+The root-owned description does nothing without the config.
 
 ## The thumbnail cache
 
