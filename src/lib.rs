@@ -1,6 +1,7 @@
 pub mod fsmodel;
 pub mod keys;
 pub mod loader;
+pub mod mosaic;
 pub mod state;
 pub mod thumbs;
 pub mod types;
