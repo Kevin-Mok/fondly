@@ -20,6 +20,7 @@ use std::time::Instant;
 const USAGE: &str = "\
 usage: fondly [PATH]         open a folder, a photo, or the current folder
        fondly --cache DIR    write previews for DIR and all its subfolders
+                             (FONDLY_PROGRESS=1 prints one line per file)
        fondly --help         print this help";
 
 #[derive(Debug, PartialEq)]
@@ -219,11 +220,16 @@ fn run_cache(dir: &Path) -> i32 {
     }
     let root = thumbs::cache_root();
     let counts = Mutex::new(CacheCounts::default());
+    let progress = std::env::var_os("FONDLY_PROGRESS").is_some();
     {
         let counts = &counts;
         loader::cache_tree(&root, dir, usize::MAX, &|path, outcome| {
             let mut counts = counts.lock().unwrap_or_else(|e| e.into_inner());
             counts.record(path, outcome);
+            // One line per file, so a script can show a percentage.
+            if progress {
+                eprintln!("file");
+            }
             true
         });
     }
