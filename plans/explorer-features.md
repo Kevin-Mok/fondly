@@ -883,7 +883,7 @@ Tick a card only after its done-check passed, its diff was read and the branch w
 - [x] nav-history `47945c1`, `10 passed`, full suite 203 + 39. `grid` still renders, Back and
   Forward muted at the start
 - [x] type-ahead `fddce2c`, `6 passed`, full suite 209 + 39
-- [ ] sort-options
+- [x] sort-options `bb4c671`, `6 passed`, full suite 215 + 39
 - [ ] multi-select
 - [ ] context-menu
 - [ ] status-bar
