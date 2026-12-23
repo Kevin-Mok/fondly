@@ -398,10 +398,12 @@ fn list_row(s: &State, i: usize, width: f32, height: f32) -> El {
         outer = outer.fill(theme::raised());
     }
 
+    // The checkbox has its own room, so it never covers the picture.
+    let check_w = if s.multi() { 24.0 } else { 0.0 };
     let art = row_height(s) - if s.list_thumbs { 8.0 } else { 6.0 };
     let mut name = row()
         .key(&key)
-        .w(name_width(s, width))
+        .max_w(name_width(s, width) - check_w)
         .h_full()
         .min_w(0.0)
         .px(8.0)
@@ -412,12 +414,8 @@ fn list_row(s: &State, i: usize, width: f32, height: f32) -> El {
         .focusable(true)
         .focus_ring(2.0, 1.0, theme::accent())
         .child(row_art(s, entry, art));
-    // The checkbox is placed by the row; it does not press the row as well.
-    if let Some(check) = select::checkbox(s, i) {
-        name = name.child(el().absolute(4.0, (height - 20.0) * 0.5).child(check));
-    }
     name = name.child(
-        row().grow(1.0).min_w(0.0).h_full().center_y().child(
+        row().min_w(0.0).h_full().center_y().child(
             text(label)
                 .font(type_::LABEL)
                 .color(theme::text())
@@ -425,7 +423,18 @@ fn list_row(s: &State, i: usize, width: f32, height: f32) -> El {
         ),
     );
     name = grid::tile_events(name, i);
-    outer = outer.child(name);
+    // Only the icon and the name are the file. The blank rest of the cell starts a drag box.
+    let mut slot = row().w(check_w).h_full().center_y();
+    if let Some(check) = select::checkbox(s, i) {
+        slot = slot.child(check);
+    }
+    let cell = row()
+        .w(name_width(s, width))
+        .h_full()
+        .min_w(0.0)
+        .child(slot)
+        .child(name);
+    outer = outer.child(cell);
 
     for column in shown_columns(s, width) {
         if column != Column::Name {
