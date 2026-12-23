@@ -458,6 +458,8 @@ impl State {
                     self.error = Some(format!("couldn't open {}: {error}", path.display()));
                 }
             }
+            // `folder-listing` opens it
+            crate::types::Kind::Folder => {}
         }
     }
 
@@ -1105,6 +1107,26 @@ mod tests {
         s.apply(Action::Open, &mut tx);
         assert_eq!(s.screen, Screen::Grid, "videos stay in the grid");
         assert!(tx.cold().is_some(), "the video was opened externally");
+    }
+
+    #[test]
+    fn a_folder_kind_opens_nothing_yet() {
+        let tmp = TempDir::new("open-folder");
+        let folder = tmp.dir("album");
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.entries = vec![Entry {
+            path: Arc::from(folder.as_path()),
+            name: Arc::from("album"),
+            kind: Kind::Folder,
+            mtime: 1_700_000_100,
+            taken: 1_700_000_100,
+            size: 0,
+        }];
+        s.selected = 0;
+        let mut tx = Tx::default();
+        s.apply(Action::Open, &mut tx);
+        assert_eq!(s.screen, Screen::Grid);
+        assert_eq!(s.dir, tmp.path());
     }
 
     #[test]

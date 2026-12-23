@@ -472,6 +472,7 @@ fn decode_fixture(path: &Path, kind: Kind, side: u32) -> Slot {
             .map_err(|error| error.to_string())
             .and_then(|bytes| thumbs::decode(path, &bytes, side)),
         Kind::Video => thumbs::video_frame(path, side),
+        Kind::Folder => Err("No photos".to_string()),
     };
     match decoded {
         Ok((w, h, rgba)) => Slot::Ready(rune::Pixels::from_rgba(w, h, rgba)),
@@ -715,6 +716,15 @@ mod tests {
         assert_eq!(counts.no_preview.len(), 1);
         assert_eq!(counts.no_preview[0].0, PathBuf::from("/tmp/d.jpg"));
         assert_eq!(counts.no_preview[0].1, "bad bytes");
+    }
+
+    #[test]
+    fn a_folder_kind_scene_slot_says_no_photos() {
+        let slot = decode_fixture(Path::new("/tmp/album"), Kind::Folder, 512);
+        let Slot::Failed(why) = slot else {
+            panic!("a folder is not a photo");
+        };
+        assert_eq!(&*why, "No photos");
     }
 
     #[test]

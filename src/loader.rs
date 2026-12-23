@@ -182,6 +182,8 @@ impl Queues {
             match job.kind {
                 Kind::Image => self.photos.push_back(job),
                 Kind::Video => self.videos.push_back(job),
+                // `folder-loader` runs these
+                Kind::Folder => {}
             }
         }
     }
@@ -602,6 +604,8 @@ fn cache_tree_run(
                     let sent = match kind {
                         Kind::Video => video_tx.send((file, mtime)).is_ok(),
                         Kind::Image => photo_tx.send((file, mtime)).is_ok(),
+                        // `Walk` yields files only
+                        Kind::Folder => false,
                     };
                     if !sent {
                         break;

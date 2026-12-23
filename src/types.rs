@@ -6,6 +6,9 @@ use std::sync::Arc;
 pub enum Kind {
     Image,
     Video,
+    /// A subfolder of the current folder, shown as a tile. `size` is 0 and `mtime` is the
+    /// folder's own modification time.
+    Folder,
 }
 
 #[derive(Clone, Debug)]
