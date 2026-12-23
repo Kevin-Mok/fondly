@@ -5,12 +5,18 @@ mod bench;
 use fondly::fsmodel;
 use fondly::keys;
 use fondly::loader::{self, Loader, Outcome};
+use fondly::details;
+use fondly::listing::{self, Column, DEFAULT_COLUMNS, Layout, Prefs};
+use fondly::naming::{Naming, NewKind};
+use fondly::pick::{self, Pick, PickMode};
+use fondly::pick_state;
 use fondly::state::State;
 use fondly::thumbs;
 use fondly::types::{Action, Entry, Kind, Screen, Slot, Sort, Tier, Want};
-use fondly::ui::{grid, theme, viewer};
+use fondly::ui::{grid, naming, pickbar, theme, viewer};
 use fondly::zoom::{self, View};
 use rune::{App, AppHandle, AppSpec, Color, Cx, El, Tx, col, el, row, spacer, text};
+use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,6 +28,10 @@ const USAGE: &str = "\
 usage: fondly [PATH]         open a folder, a photo, or the current folder
        fondly --cache DIR    write previews for DIR and all its subfolders
                              (FONDLY_PROGRESS=1 prints one line per file)
+       fondly --pick open|save|dir --out FILE [--multiple] [--dir DIR]
+              [--name NAME] [--title TEXT] [--accept TEXT]
+              [--filter 'LABEL<TAB>GLOB;GLOB']... [--filter-index N]
+                             choose files for another app
        fondly --help         print this help";
 
 #[derive(Debug, PartialEq)]
@@ -40,6 +50,17 @@ fn main() {
     let boot = Instant::now();
     clear_terminal_startup_id();
     let bench = std::env::var("FONDLY_BENCH").is_ok_and(|v| v == "1");
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--pick") {
+        match pick::parse(&args[1..]) {
+            Ok(pick) => return run_pick(pick, boot, bench),
+            Err(err) => {
+                eprintln!("fondly: {err}");
+                eprintln!("{USAGE}");
+                std::process::exit(2);
+            }
+        }
+    }
     let mode = match parse_args(std::env::args().skip(1).collect()) {
         Ok(mode) => mode,
         Err(err) => {
@@ -51,7 +72,7 @@ fn main() {
     match mode {
         Mode::Help => println!("{USAGE}"),
         Mode::Cache { dir } => std::process::exit(run_cache(&dir)),
-        Mode::Open { path, rune_args } => run_app(path, rune_args, boot, bench),
+        Mode::Open { path, rune_args } => run_app(path, rune_args, None, boot, bench),
     }
 }
 
@@ -112,9 +133,48 @@ struct Startup {
     subdirs: Vec<PathBuf>,
 }
 
+/// The view choices a window starts with when none are saved.
+fn default_prefs(picking: bool) -> Prefs {
+    Prefs {
+        layout: if picking { Layout::List } else { Layout::Grid },
+        thumbs: true,
+        sort: if picking {
+            Sort::ModifiedDesc
+        } else {
+            Sort::DateDesc
+        },
+        columns: DEFAULT_COLUMNS.to_vec(),
+    }
+}
+
+/// `$XDG_STATE_HOME/fondly/view`, or `picker-view` for a picker.
+fn prefs_file(picking: bool) -> Option<PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|home| home.join(".local/state")))?;
+    let name = if picking { "picker-view" } else { "view" };
+    Some(state.join("fondly").join(name))
+}
+
+/// The folder a picker opens on: the asked one, else Downloads, else home.
+fn pick_dir(asked: Option<&Path>, home: &Path) -> PathBuf {
+    asked
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain([home.join("Downloads"), home.to_path_buf()])
+        .find(|dir| std::fs::read_dir(dir).is_ok())
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn run_pick(pick: Pick, boot: Instant, bench: bool) {
+    let dir = pick_dir(pick.dir.as_deref(), &home_dir().unwrap_or_default());
+    run_app(Some(dir), Vec::new(), Some(pick), boot, bench);
+}
+
 /// What the first frame shows. A folder opens the grid; a file opens the viewer on it with its
 /// folder loaded; no path opens the current folder.
-fn startup(path: Option<&Path>) -> Result<Startup, String> {
+fn startup(path: Option<&Path>, sort: Sort) -> Result<Startup, String> {
     let cwd =
         std::env::current_dir().map_err(|e| format!("cannot read the current folder: {e}"))?;
     let (dir, file) = match path {
@@ -138,8 +198,10 @@ fn startup(path: Option<&Path>) -> Result<Startup, String> {
         }
     };
     let root = path.map(|_| dir.clone());
-    let (subdirs, entries) =
-        fsmodel::list(&dir, Sort::DateDesc).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let (folders, files) =
+        fsmodel::list_full(&dir, sort).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let subdirs = folders.iter().map(|e| e.path.to_path_buf()).collect();
+    let entries = fsmodel::shown_entries(true, folders, files);
     let mut selected = 0;
     let mut screen = Screen::Grid;
     if let Some(file) = &file
@@ -148,7 +210,9 @@ fn startup(path: Option<&Path>) -> Result<Startup, String> {
             .position(|entry| entry.path.as_ref() == file.as_path())
     {
         selected = index;
-        screen = Screen::Viewer;
+        if entries[index].kind != Kind::Other {
+            screen = Screen::Viewer;
+        }
     }
     Ok(Startup {
         dir,
@@ -246,15 +310,30 @@ fn run_cache(dir: &Path) -> i32 {
 }
 
 /// Opens the window on the folder or file in `path`. Bad paths exit 2 before Rune starts.
-fn run_app(path: Option<PathBuf>, rune_args: Vec<String>, boot: Instant, bench: bool) {
-    let start = match startup(path.as_deref()) {
+fn run_app(
+    path: Option<PathBuf>,
+    rune_args: Vec<String>,
+    pick: Option<Pick>,
+    boot: Instant,
+    bench: bool,
+) {
+    let picking = pick.is_some();
+    let prefs_file = prefs_file(picking);
+    let prefs = match &prefs_file {
+        Some(file) => listing::load_prefs(file, default_prefs(picking)),
+        None => default_prefs(picking),
+    };
+    let title = pick
+        .as_ref()
+        .map_or_else(|| "Fondly".to_string(), |pick| pick.title.clone());
+    let start = match startup(path.as_deref(), prefs.sort) {
         Ok(start) => start,
         Err(err) => {
             eprintln!("fondly: {err}");
             std::process::exit(2);
         }
     };
-    rune::set_app_id("fondly");
+    rune::set_app_id(if picking { "fondly-picker" } else { "fondly" });
     if bench {
         bench::set_boot(boot);
     }
@@ -262,7 +341,7 @@ fn run_app(path: Option<PathBuf>, rune_args: Vec<String>, boot: Instant, bench: 
         scenes: scenes(),
         min_size: Some((520.0, 380.0)),
         poll: bench.then_some(bench::poll),
-        ..AppSpec::without_init("Fondly", (1200.0, 800.0), view)
+        ..AppSpec::without_init(title, (1200.0, 800.0), view)
     };
     let app = App::new(spec);
     let handle = app.handle();
@@ -282,18 +361,27 @@ fn run_app(path: Option<PathBuf>, rune_args: Vec<String>, boot: Instant, bench: 
         state.selected = selected;
         state.entries = entries;
         state.subdirs = subdirs;
+        state.set_prefs(prefs);
+        state.prefs_file = prefs_file;
+        if let Some(pick) = pick {
+            state.root = None;
+            pick_state::begin(&mut state, pick);
+            // The first listing did not know the filters.
+            state.apply(Action::Rescan, &mut Tx::default());
+        }
         // Parsing only: a bookmarked folder on a missing automount must not hold up the window.
         let bookmarks = fsmodel::parse_bookmarks(&bookmark_file());
         state.bookmarks = bookmarks.clone();
         let folders: Vec<PathBuf> = bookmarks.iter().map(|(_, dir)| dir.clone()).collect();
         let deep = deep_enough(&dir, state.root.as_deref(), &folders, home_dir().as_deref());
+        state.details_worker = Some(details::Worker::start(handle.clone()));
         let loader = Loader::start(handle.clone());
         loader.fill(state.dir.clone(), deep);
         state.loader = Some(loader);
         if let Some(file) = &file
-            && state.screen != Screen::Viewer
+            && !state.entries.iter().any(|e| e.path.as_ref() == file.as_path())
         {
-            state.error = Some(format!("{}: not a photo or video", file.display()));
+            state.error = Some(format!("{}: not in this folder's list", file.display()));
         }
         state.request();
         check_bookmarks(handle, bookmarks);
@@ -336,6 +424,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut root = el().w_full().h_full().fill(theme::bg()).child(screen);
     if let Some(paths) = &s.confirm_delete {
         root = root.child(confirm_dialog(paths));
+    }
+    if let Some(open) = &s.naming {
+        root = root.child(naming::dialog(s, open));
+    }
+    if let Some(path) = s.pick.as_ref().and_then(|pick| pick.overwrite.as_ref()) {
+        root = root.child(pickbar::overwrite_dialog(path));
     }
     if let Some(error) = &s.error {
         root = root.child(error_toast(error));
@@ -470,6 +564,7 @@ fn empty_scene_dir() -> PathBuf {
 }
 
 fn fill_from_disk(s: &mut State, dir: PathBuf) {
+    s.sort = Sort::DateDesc;
     let (folders, files) =
         fsmodel::list_full(&dir, s.sort).expect("the fixtures folder is readable");
     s.subdirs = folders.iter().map(|e| e.path.to_path_buf()).collect();
@@ -482,15 +577,21 @@ fn fill_from_disk(s: &mut State, dir: PathBuf) {
     s.view = View::default();
     s.confirm_delete = None;
     s.error = None;
+    // A snapshot must not depend on, or change, the user's own choices.
+    s.prefs_file = None;
+    s.layout = Layout::Grid;
+    s.list_thumbs = true;
+    s.columns = DEFAULT_COLUMNS.to_vec();
 }
 
 /// A snapshot gets one frame, so decode the fixtures now instead of waiting for the loader.
-fn decode_fixture(path: &Path, kind: Kind, side: u32) -> Slot {
+fn decode_fixture(path: &Path, kind: Kind, side: u32) -> Option<Slot> {
     let decoded = match kind {
         Kind::Image => std::fs::read(path)
             .map_err(|error| error.to_string())
             .and_then(|bytes| thumbs::decode(path, &bytes, side)),
         Kind::Video => thumbs::video_frame(path, side),
+        Kind::Other => return None,
         // The loader raises every thumbnail tier to XLarge and caps a mosaic at 1024, so a folder
         // tile is at least 512 px even when the grid asks for a 256 px slot.
         Kind::Folder => {
@@ -508,10 +609,10 @@ fn decode_fixture(path: &Path, kind: Kind, side: u32) -> Slot {
             )
         }
     };
-    match decoded {
+    Some(match decoded {
         Ok((w, h, rgba)) => Slot::Ready(rune::Pixels::from_rgba(w, h, rgba)),
         Err(why) => Slot::Failed(why.into()),
-    }
+    })
 }
 
 /// The side length `want` stands for.
@@ -525,8 +626,10 @@ fn want_side(want: Want) -> u32 {
 /// Fills one fixture's slot for `want` so a one-frame snapshot is never blank.
 fn preload_one(s: &mut State, at: usize, want: Want) {
     let entry = &s.entries[at];
-    let slot = decode_fixture(&entry.path, entry.kind, want_side(want));
-    s.slots.insert((entry.path.clone(), want), slot);
+    let key = (entry.path.clone(), want);
+    if let Some(slot) = decode_fixture(&entry.path, entry.kind, want_side(want)) {
+        s.slots.insert(key, slot);
+    }
 }
 
 /// Fills every fixture's slot for the screen so a one-frame snapshot is never blank.
@@ -711,6 +814,66 @@ fn scene_explorer_showcase(s: &mut State) {
     }
 }
 
+fn scene_list(s: &mut State) {
+    fill_from_disk(s, showcase_dir());
+    std::fs::write(s.dir.join("notes.md"), "notes").expect("write a showcase file");
+    std::fs::write(s.dir.join("cards.zip"), [0u8; 4096]).expect("write a showcase file");
+    let dir = s.dir.clone();
+    fill_from_disk(s, dir);
+    s.win = [1200.0, 800.0];
+    s.layout = Layout::List;
+    s.columns.extend([Column::Length, Column::Items]);
+    preload_scene(s, Want::Thumb(Tier::Normal));
+}
+
+fn scene_list_plain(s: &mut State) {
+    scene_list(s);
+    s.columns = DEFAULT_COLUMNS.to_vec();
+    s.list_thumbs = false;
+}
+
+fn scene_new_file(s: &mut State) {
+    scene_grid(s);
+    s.name_edit = rune::TextEdit::new("notes.md");
+    s.naming = Some(Naming {
+        kind: NewKind::File,
+        error: None,
+    });
+}
+
+/// A picker as an app would ask for it. Nothing accepts in a snapshot, so `out` is never written.
+fn scene_pick(s: &mut State, mode: PickMode) {
+    scene_list(s);
+    s.columns = DEFAULT_COLUMNS.to_vec();
+    let save = mode == PickMode::Save;
+    pick_state::begin(
+        s,
+        Pick {
+            mode,
+            multiple: !save,
+            out: s.dir.join("answer"),
+            dir: Some(s.dir.clone()),
+            name: if save { "cards-1.0.0.zip" } else { "" }.to_string(),
+            title: if save { "Save" } else { "Open" }.to_string(),
+            accept: if save { "Save" } else { "Open" }.to_string(),
+            filters: vec![pick::Filter {
+                label: "All files".to_string(),
+                globs: vec!["*".to_string()],
+            }],
+            filter: Some(0),
+            overwrite: None,
+        },
+    );
+}
+
+fn scene_pick_open(s: &mut State) {
+    scene_pick(s, PickMode::Open);
+}
+
+fn scene_pick_save(s: &mut State) {
+    scene_pick(s, PickMode::Save);
+}
+
 type Scene = (&'static str, fn(&mut State));
 
 static SCENES: &[Scene] = &[
@@ -725,6 +888,11 @@ static SCENES: &[Scene] = &[
     ("grid-marks", scene_grid_marks),
     ("context-menu", scene_context_menu),
     ("explorer-showcase", scene_explorer_showcase),
+    ("list", scene_list),
+    ("list-plain", scene_list_plain),
+    ("new-file", scene_new_file),
+    ("pick-open", scene_pick_open),
+    ("pick-save", scene_pick_save),
 ];
 
 fn scenes() -> &'static [Scene] {
@@ -886,7 +1054,7 @@ mod tests {
         let image = loader::folder_thumbnail(&dir, 512, &|_, _, _| None, &|_| None);
         assert_eq!(image, Err("No photos".to_string()));
         let slot = decode_fixture(&dir, Kind::Folder, 512);
-        let Slot::Failed(why) = slot else {
+        let Some(Slot::Failed(why)) = slot else {
             panic!("a folder with no photos is not a tile image");
         };
         assert_eq!(&*why, "No photos");
@@ -933,7 +1101,7 @@ mod tests {
 
     #[test]
     fn startup_lists_the_fixtures_folder() {
-        let start = startup(Some(&fixtures())).unwrap();
+        let start = startup(Some(&fixtures()), Sort::DateDesc).unwrap();
         assert_eq!(start.dir, fixtures());
         assert_eq!(start.root.as_deref(), Some(fixtures().as_path()));
         assert_eq!(start.file, None);
@@ -945,7 +1113,7 @@ mod tests {
 
     #[test]
     fn a_relative_folder_is_made_absolute_before_listing() {
-        let start = startup(Some(Path::new("tests/fixtures"))).unwrap();
+        let start = startup(Some(Path::new("tests/fixtures")), Sort::DateDesc).unwrap();
         let absolute = std::fs::canonicalize("tests/fixtures").unwrap();
         assert!(start.dir.is_absolute());
         assert_eq!(start.dir, absolute);
@@ -954,7 +1122,7 @@ mod tests {
 
     #[test]
     fn a_relative_dot_at_home_is_never_deep() {
-        let start = startup(Some(Path::new("."))).unwrap();
+        let start = startup(Some(Path::new(".")), Sort::DateDesc).unwrap();
         assert!(start.dir.is_absolute());
         // `fondly .` in the home folder must not cache the whole home folder.
         assert!(!deep_enough(
@@ -973,7 +1141,7 @@ mod tests {
 
     #[test]
     fn a_relative_file_keeps_its_name() {
-        let start = startup(Some(Path::new("tests/fixtures/embedded-preview.jpg"))).unwrap();
+        let start = startup(Some(Path::new("tests/fixtures/embedded-preview.jpg")), Sort::DateDesc).unwrap();
         assert!(start.dir.is_absolute());
         let file = start.file.expect("the given file");
         assert_eq!(file.file_name().unwrap(), "embedded-preview.jpg");
@@ -983,7 +1151,7 @@ mod tests {
 
     #[test]
     fn startup_without_a_path_has_no_root() {
-        let start = startup(None).unwrap();
+        let start = startup(None, Sort::DateDesc).unwrap();
         assert_eq!(start.root, None);
         assert_eq!(start.file, None);
         assert_eq!(start.screen, Screen::Grid);
@@ -992,7 +1160,7 @@ mod tests {
     #[test]
     fn startup_opens_a_file_in_its_folder() {
         let path = fixtures().join("embedded-preview.jpg");
-        let start = startup(Some(&path)).unwrap();
+        let start = startup(Some(&path), Sort::DateDesc).unwrap();
         assert_eq!(start.dir, fixtures());
         assert_eq!(start.root.as_deref(), Some(fixtures().as_path()));
         assert_eq!(start.file.as_deref(), Some(path.as_path()));
@@ -1004,7 +1172,7 @@ mod tests {
     fn startup_rejects_a_missing_path() {
         let missing =
             std::env::temp_dir().join(format!("fondly-s7-missing-{}", std::process::id()));
-        assert!(startup(Some(&missing)).is_err());
+        assert!(startup(Some(&missing), Sort::DateDesc).is_err());
     }
 
     #[test]
@@ -1047,7 +1215,12 @@ mod tests {
                 "grid-folders-hidden",
                 "grid-marks",
                 "context-menu",
-                "explorer-showcase"
+                "explorer-showcase",
+                "list",
+                "list-plain",
+                "new-file",
+                "pick-open",
+                "pick-save"
             ]
         );
     }
@@ -1290,5 +1463,18 @@ mod tests {
         state.bookmarks.push(("Gone".into(), dead.clone()));
         forget_bookmark(&mut state, &dead);
         assert_eq!(state.bookmarks, scene_bookmarks());
+    }
+
+    #[test]
+    fn missing_dir_falls_back() {
+        let home = std::env::temp_dir().join(format!("fondly-pick-home-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let gone = home.join("gone");
+        assert_eq!(pick_dir(Some(&gone), &home), home, "no Downloads folder yet");
+        std::fs::create_dir_all(home.join("Downloads")).unwrap();
+        assert_eq!(pick_dir(Some(&gone), &home), home.join("Downloads"));
+        assert_eq!(pick_dir(None, &home), home.join("Downloads"));
+        assert_eq!(pick_dir(Some(&home), &home), home);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

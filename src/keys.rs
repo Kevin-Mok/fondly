@@ -1,4 +1,6 @@
 //! The keymap. Card S4b.
+use crate::listing::Layout;
+use crate::naming::NewKind;
 use crate::state::State;
 use crate::types::{Action, Screen};
 use rune::{Key, KeyEvent, Tx};
@@ -13,6 +15,66 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return false;
+    }
+    if s.naming.is_some() {
+        // This runs before the name field hears the key, so leave it everything else.
+        if matches!(ev.key, Key::Escape) {
+            s.apply(Action::CancelNew, tx);
+            return true;
+        }
+        return false;
+    }
+    let picking = s.pick.is_some();
+    if s.pick.as_ref().is_some_and(|pick| pick.overwrite.is_some()) {
+        if matches!(ev.key, Key::Escape) {
+            s.apply(Action::PickKeep, tx);
+            return true;
+        }
+        return false;
+    }
+    if picking && s.screen == Screen::Grid {
+        if matches!(ev.key, Key::Enter) && ev.mods.ctrl {
+            s.apply(Action::PickAccept, tx);
+            return true;
+        }
+        if matches!(ev.key, Key::Escape) && s.menu.is_none() && s.col_menu.is_none() {
+            // Esc during a drag ends the drag, which Rune reports to it.
+            if s.marquee.is_some() {
+                return false;
+            }
+            s.apply(Action::PickCancel, tx);
+            return true;
+        }
+        if tx.focused() == Some("pick-name") {
+            return false;
+        }
+        if matches!(&ev.key, Key::Text(text) if text == " ") && s.typed.is_empty() {
+            s.apply(Action::PickPreview, tx);
+            return true;
+        }
+    }
+    if s.screen == Screen::Grid {
+        let action = if ev.is_command('n') {
+            Some(Action::AskNew(if ev.mods.shift {
+                NewKind::Folder
+            } else {
+                NewKind::File
+            }))
+        } else if ev.is_command('h') {
+            Some(Action::ToggleHidden)
+        } else if ev.is_command('1') {
+            Some(Action::SetLayout(Layout::List))
+        } else if ev.is_command('2') {
+            Some(Action::SetLayout(Layout::Grid))
+        } else if ev.is_command('t') && s.layout == Layout::List {
+            Some(Action::ToggleThumbs)
+        } else {
+            None
+        };
+        if let Some(action) = action {
+            s.apply(action, tx);
+            return true;
+        }
     }
     if ev.is_command('f') && ev.mods.shift {
         s.apply(Action::ToggleFolders, tx);
@@ -69,7 +131,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Backspace if s.screen == Screen::Viewer => Action::Back,
         Key::Backspace => Action::Parent,
         Key::Escape if s.screen == Screen::Viewer => Action::Back,
-        Key::Escape if s.menu.is_some() => Action::CloseMenu,
+        Key::Escape if s.menu.is_some() || s.col_menu.is_some() => Action::CloseMenu,
         Key::Escape => return false,
         Key::Function(11) => Action::FullScreen,
         Key::Text(text) if s.screen == Screen::Viewer => {

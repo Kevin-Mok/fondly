@@ -1,7 +1,14 @@
+pub mod details;
 pub mod fsmodel;
 pub mod keys;
+pub mod listing;
 pub mod loader;
+pub mod marquee;
 pub mod mosaic;
+pub mod naming;
+pub mod pick;
+pub mod pick_state;
+pub mod sorting;
 pub mod state;
 pub mod thumbs;
 pub mod types;

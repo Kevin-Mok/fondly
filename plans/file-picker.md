@@ -138,6 +138,9 @@ Read for interface shape only. No code is copied, so no licence applies.
   exact change.
 - Where a card below describes state fields, keys, top-bar buttons, scenes or anything else in a shared
   file, `contracts` has already added it. The text is there so you know how it behaves.
+- **The stub in your file is the exact contract.** It is newer than the card text: where names,
+  arguments or types differ, keep the stub's. Replace its body, not its signature. You may add private
+  helpers. `src/state.rs` shows every field and how each action calls your functions.
 - Other cards' functions are stubs in your worktree. A listed test that needs one is still written,
   marked `#[ignore = "needs <ID>"]`. The orchestrator removes the mark after the merge.
 - Done-checks in a worktree cover the card's own module: `cargo test <module>`. Full test runs,
@@ -217,6 +220,12 @@ together after the contracts commit.
 - Any signature the cards leave open is fixed here and written into this plan in the same commit.
 - **Done-check:** `cargo test` prints `0 failed` and `cargo clippy -- -D warnings` exits 0.
 - **Commit:** `feat: add file picker contracts`
+- **Settled here:** both name fields are `rune::TextEdit` values in `State` (`name_edit`, `pick_name`),
+  so `Naming` holds only `kind` and `error`. `marquee::Geo` carries the layout a drag needs, for tiles
+  and rows. `PickKeep` closes the replace question. `OpenColumnMenu` opens the header menu that
+  `list::column_menu` draws. `details::Worker` is the background thread and `details::wanted` is its
+  testable half. Tiles and rows are a Rune `hover_group`, so a checkbox shows on hover with
+  `group_opacity`. The picker's tile menu has no Trash row.
 
 ### 1. `other-kind`
 

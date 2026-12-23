@@ -5,21 +5,19 @@
 //! at the entries it shows, and zooms with `Ctrl` + wheel, the slider or the top-bar buttons.
 use crate::state::State;
 use crate::types::{
-    Action, Entry, Kind, Screen, Slot, SlotKey, Sort, SortKey, Want, default_for, descending,
-    flipped,
+    Action, Kind, Screen, Sort, SortKey, default_for, descending, flipped,
 };
-use crate::ui::{sidebar, statusbar, theme};
-use crate::zoom::want_for;
+use crate::listing::Layout;
+use crate::marquee::Geo;
+use crate::naming::NewKind;
+use crate::ui::{list, pickbar, select, sidebar, statusbar, theme, tile};
 use rune::tok::type_;
-use rune::{Cx, Drag, El, ScrollSpec, Shape, SurfaceFit, Tx, VisibleRows, col, el, row, text};
+use rune::{Cx, Drag, El, ScrollSpec, Tx, VisibleRows, col, el, row, text};
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Room under a tile for its filename, in points.
 const NAME_H: f32 = 20.0;
-/// Play badge diameter over a video tile, in points.
-const BADGE: f32 = 40.0;
 /// The zoom slider's track width, in points.
 const SLIDER_W: f32 = 120.0;
 /// The zoom slider's thumb diameter, in points.
@@ -32,50 +30,6 @@ const MENU_ROW_H: f32 = 28.0;
 const SLIDER_MAX_COLS: usize = 10;
 /// The smallest cell the slider may pick while it reaches ten columns.
 const SLIDER_MIN_CELL: f32 = 24.0;
-
-/// The longest side a slot was made for, so tiers and full-size reads compare directly.
-fn slot_px(want: Want) -> u32 {
-    match want {
-        Want::Thumb(tier) => tier as u32,
-        Want::Px(px) => px,
-    }
-}
-
-/// The slot a tile draws: the exact want when it is there, else the largest ready one, else the
-/// largest failed one, so a failure keeps its tile visible instead of showing a blank block.
-fn best_slot<'a>(slots: &'a HashMap<SlotKey, Slot>, path: &Path, want: Want) -> Option<&'a Slot> {
-    let mut ready: Option<(u32, &'a Slot)> = None;
-    let mut failed: Option<(u32, &'a Slot)> = None;
-    for ((candidate, slot_want), slot) in slots {
-        if candidate.as_ref() != path {
-            continue;
-        }
-        if *slot_want == want {
-            return Some(slot);
-        }
-        let px = slot_px(*slot_want);
-        let best = match slot {
-            Slot::Ready(_) => &mut ready,
-            Slot::Failed(_) => &mut failed,
-        };
-        if best.is_none_or(|(seen, _)| px > seen) {
-            *best = Some((px, slot));
-        }
-    }
-    ready.or(failed).map(|(_, slot)| slot)
-}
-
-/// Why a tile has no picture to show, if it has none. A folder is never empty: it says why the
-/// mosaic could not be made instead.
-fn tile_error<'a>(slots: &'a HashMap<SlotKey, Slot>, entry: &Entry, want: Want) -> Option<&'a str> {
-    if entry.size == 0 && entry.kind != Kind::Folder {
-        return Some("Empty file");
-    }
-    match best_slot(slots, &entry.path, want) {
-        Some(Slot::Failed(reason)) => Some(reason),
-        _ => None,
-    }
-}
 
 /// Filenames are hidden below this cell size, as pcmanfm does when tiles get small.
 fn name_visible(cell: f32) -> bool {
@@ -98,6 +52,9 @@ fn sort_label(key: SortKey) -> &'static str {
         SortKey::Name => "Name",
         SortKey::Type => "Type",
         SortKey::Size => "Size",
+        SortKey::Modified => "Modified",
+        SortKey::Created => "Created",
+        SortKey::Ext => "Ext",
     }
 }
 
@@ -133,7 +90,7 @@ fn grid_width(s: &State, win_w: f32) -> f32 {
         return s.grid_w;
     }
     let sidebar = if s.sidebar { theme::SIDEBAR_W } else { 0.0 };
-    (win_w - sidebar - 2.0 * theme::GAP).max(0.0)
+    (win_w - sidebar - 2.0 * select::MARGIN).max(0.0)
 }
 
 /// The tile height with room for a name, when names are shown.
@@ -202,7 +159,7 @@ fn on_grid_layout(s: &mut State, rect: [f32; 4], _tx: &mut Tx) {
 
 /// Stores the entries on screen, asking the loader only when they changed. In a virtual grid
 /// Rune's "rows" are items, so the range is already in entry indices.
-fn on_visible_rows(s: &mut State, rows: VisibleRows) -> bool {
+pub(crate) fn on_visible_rows(s: &mut State, rows: VisibleRows) -> bool {
     let end = rows.overlapping.end.min(s.entries.len());
     let next = rows.overlapping.start.min(end)..end;
     if next == s.visible {
@@ -230,70 +187,6 @@ fn on_grid_wheel(s: &mut State, event: rune::WheelEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// The failure text on a tile: the filename over the reason, on `surface`, never an icon.
-fn failed_tile(name: &str, reason: &str) -> El {
-    col()
-        .w_full()
-        .h_full()
-        .px(6.0)
-        .gap(2.0)
-        .center()
-        .child(
-            text(name.to_string())
-                .font(type_::LABEL)
-                .color(theme::text())
-                .truncate_middle(),
-        )
-        .child(
-            text(reason.to_string())
-                .font(type_::LABEL)
-                .color(theme::muted())
-                .truncate_middle(),
-        )
-}
-
-/// The play badge centred over a video tile.
-fn play_badge(cell: f32) -> El {
-    let triangle = Shape::new().fill([[0.0, 0.0], [0.0, 14.0], [10.0, 7.0]], theme::text());
-    row()
-        .absolute((cell - BADGE).max(0.0) * 0.5, (cell - BADGE).max(0.0) * 0.5)
-        .size(BADGE, BADGE)
-        .radius(BADGE * 0.5)
-        .fill(theme::surface().alpha(0.82))
-        .border(1.0, theme::border())
-        .center()
-        .child(el().size(10.0, 14.0).shape(triangle))
-}
-
-/// The folder badge: a small disc holding a folder glyph, 6 pt in from the tile's bottom-left
-/// corner once its mosaic is ready.
-fn folder_badge(cell: f32) -> El {
-    let diameter = (cell * 0.16).clamp(16.0, 26.0);
-    let width = diameter * 0.5;
-    let scale = width / 16.0;
-    let glyph = Shape::new().fill(
-        [
-            [0.0, 2.0],
-            [0.0, 12.0],
-            [16.0, 12.0],
-            [16.0, 4.0],
-            [8.0, 4.0],
-            [6.0, 2.0],
-        ]
-        .map(|[x, y]| [x * scale, y * scale]),
-        theme::text(),
-    );
-    row()
-        .key("folder-badge")
-        .absolute(6.0, cell - diameter - 6.0)
-        .size(diameter, diameter)
-        .radius(diameter * 0.5)
-        .fill(theme::surface().alpha(0.82))
-        .border(1.0, theme::border())
-        .center()
-        .child(el().size(width, 12.0 * scale).shape(glyph))
-}
-
 /// The action a press on tile `i` means: extend from the anchor with Shift, toggle the mark
 /// with Ctrl or ⌘, and otherwise select.
 fn press_action(mods: rune::Mods, i: usize) -> Action {
@@ -309,34 +202,11 @@ fn press_action(mods: rune::Mods, i: usize) -> Action {
 /// One tile: the best slot it has, a play badge for videos, its name when tiles are big enough,
 /// the soft ring when it is marked, and the accent ring when it is selected. One press selects it
 /// or marks it; a double press opens it.
-fn tile(s: &State, i: usize) -> El {
-    let entry = &s.entries[i];
+fn grid_tile(s: &State, i: usize) -> El {
     let cell = s.cell;
-    let label = entry.name.to_string();
-    let want = want_for(cell, s.scale);
-    // The viewer's photo carries the same id, so it grows out of this tile.
-    let mut area = el()
-        .matched(entry.path.to_string_lossy().into_owned())
-        .w_full()
-        .h(cell)
-        .radius(theme::RADIUS)
-        .fill(theme::surface());
-    let error = tile_error(&s.slots, entry, want);
-    if let Some(reason) = error {
-        area = area.child(failed_tile(&entry.name, reason));
-    } else if let Some(Slot::Ready(pixels)) = best_slot(&s.slots, &entry.path, want) {
-        area = area.pixels_fit(pixels, SurfaceFit::Fit);
-    }
-    if entry.kind == Kind::Video && error.is_none() {
-        area = area.child(play_badge(cell));
-    }
-    if entry.kind == Kind::Folder
-        && matches!(best_slot(&s.slots, &entry.path, want), Some(Slot::Ready(_)))
-    {
-        area = area.child(folder_badge(cell));
-    }
-
-    let mut children = vec![area];
+    let label = s.entries[i].name.to_string();
+    let marked = s.marked.contains(&s.entries[i].path);
+    let mut children = vec![tile::art(s, i)];
     if name_visible(cell) {
         children.push(
             row().w_full().h(NAME_H).px(6.0).center_y().child(
@@ -348,7 +218,7 @@ fn tile(s: &State, i: usize) -> El {
         );
     }
 
-    if s.marked.iter().any(|marked| marked == &entry.path) {
+    if marked {
         children.push(
             el().absolute(0.0, 0.0)
                 .size(cell, tile_h(cell))
@@ -367,14 +237,27 @@ fn tile(s: &State, i: usize) -> El {
         );
     }
 
-    col()
-        .size(cell, tile_h(cell))
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, theme::accent())
-        .press_scale(0.97)
-        .children(children)
+    if let Some(check) = select::checkbox(s, i) {
+        children.push(el().absolute(6.0, 6.0).child(check));
+    }
+
+    tile_events(
+        col()
+            .size(cell, tile_h(cell))
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, theme::accent())
+            .press_scale(0.97),
+        i,
+    )
+    .children(children)
+}
+
+/// What pressing entry `i` does, for tiles and list rows alike: select or mark, open on a second
+/// click, and the menu on a right-click. It is also the hover group its checkbox shows for.
+pub(crate) fn tile_events(el: El, i: usize) -> El {
+    el.hover_group()
         .on_press(move |s: &mut State, tx: &mut Tx| {
             let mods = tx.mods();
             s.apply(press_action(mods, i), tx);
@@ -424,7 +307,11 @@ fn context_menu(s: &State) -> Option<El> {
     }
     let menu = s.menu?;
     let entry = s.entries.get(menu.at)?;
-    let rows = if entry.kind == Kind::Folder { 1 } else { 2 };
+    let rows = if entry.kind == Kind::Folder || s.pick.is_some() {
+        1
+    } else {
+        2
+    };
     let [x, y] = menu_origin(menu.x, menu.y, s.win, rows);
     let mut sheet = col()
         .absolute(x, y)
@@ -434,7 +321,7 @@ fn context_menu(s: &State) -> Option<El> {
         .border(1.0, theme::border())
         .shadow(4.0, 12.0, theme::viewer_bg())
         .child(menu_row("menu-open", "Open", menu.at, Action::Open));
-    if entry.kind != Kind::Folder {
+    if rows == 2 {
         sheet = sheet.child(menu_row(
             "menu-trash",
             "Move to Trash",
@@ -477,13 +364,19 @@ fn grid_view(s: &State, grid_w: f32) -> El {
             s.entries.len(),
             (cell, tile_h(cell)),
             |s: &State, i| Cow::Owned(s.entries[i].path.to_string_lossy().into_owned()),
-            tile,
+            grid_tile,
         )
         .virtual_grid_cols(cols_for(grid_w, cell))
         .virtual_overscan(1.5, 0.25)
         .on_wheel(on_grid_wheel)
         .on_visible_rows_detail(on_visible_rows);
-    scroll.child(col().w_full().padding(theme::GAP).child(grid))
+    let geo = Geo {
+        cols: cols_for(grid_w, cell),
+        size: [cell, tile_h(cell)],
+        gap: theme::GAP,
+        rows: false,
+    };
+    scroll.child(select::wrap(s, grid, geo))
 }
 
 /// One top-bar button: a caption for the eye, a label for the screen reader, and its action.
@@ -655,6 +548,28 @@ fn zoom_slider(s: &State, grid_w: f32) -> El {
         )
 }
 
+/// A button that is on or off: accent when it is on.
+fn toggle_button(key: &'static str, caption: &'static str, label: &'static str, on: bool, action: Action) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, theme::accent())
+        .h_full()
+        .px(8.0)
+        .center()
+        .radius(theme::RADIUS)
+        .press_scale(0.96)
+        .hover_fill(theme::raised())
+        .on_press(move |s: &mut State, tx: &mut Tx| s.apply(action.clone(), tx))
+        .child(text(caption).font(type_::LABEL).color(if on {
+            theme::accent()
+        } else {
+            theme::muted()
+        }))
+}
+
 /// The clickable path: every folder from the root down, each going straight there.
 fn path_parts(s: &State) -> Vec<El> {
     let mut parts: Vec<(String, PathBuf)> = Vec::new();
@@ -715,7 +630,7 @@ fn path_parts(s: &State) -> Vec<El> {
 
 /// The top bar: parent, the path, the item count, sort, and the zoom slider.
 fn top_bar(s: &State, grid_w: f32) -> El {
-    row()
+    let bar = row()
         .key("top-bar")
         .w_full()
         .h(theme::TOP_BAR_H)
@@ -752,7 +667,43 @@ fn top_bar(s: &State, grid_w: f32) -> El {
         )
         .child(el().grow(1.0))
         .child(folders_toggle(s.show_folders))
-        .child(sort_button("sort-date", default_for(SortKey::Date), s.sort))
+        .child(bar_button(
+            "new-file",
+            "New file",
+            "New file",
+            Action::AskNew(NewKind::File),
+        ))
+        .child(bar_button(
+            "new-folder",
+            "New folder",
+            "New folder",
+            Action::AskNew(NewKind::Folder),
+        ))
+        .child(toggle_button(
+            "layout-list",
+            "List",
+            "Show as a list",
+            s.layout == Layout::List,
+            Action::SetLayout(Layout::List),
+        ))
+        .child(toggle_button(
+            "layout-grid",
+            "Grid",
+            "Show as a grid",
+            s.layout == Layout::Grid,
+            Action::SetLayout(Layout::Grid),
+        ));
+    if s.layout == Layout::List {
+        // The column headers sort, and rows have fixed heights.
+        return bar.child(toggle_button(
+            "toggle-thumbs",
+            "Thumbnails",
+            "Show or hide thumbnails",
+            s.list_thumbs,
+            Action::ToggleThumbs,
+        ));
+    }
+    bar.child(sort_button("sort-date", default_for(SortKey::Date), s.sort))
         .child(sort_button("sort-name", default_for(SortKey::Name), s.sort))
         .child(sort_button("sort-type", default_for(SortKey::Type), s.sort))
         .child(sort_button("sort-size", default_for(SortKey::Size), s.sort))
@@ -763,6 +714,10 @@ fn top_bar(s: &State, grid_w: f32) -> El {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let grid_w = grid_width(s, cx.window_size().0);
+    let entries = match s.layout {
+        Layout::List => list::view(s, grid_w),
+        Layout::Grid => grid_view(s, grid_w),
+    };
     let body = if s.sidebar {
         row()
             .key("body")
@@ -770,14 +725,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .grow(1.0)
             .min_h(0.0)
             .child(sidebar::view(s, cx))
-            .child(grid_view(s, grid_w))
+            .child(entries)
     } else {
         row()
             .key("body")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(grid_view(s, grid_w))
+            .child(entries)
     };
     let mut screen = col()
         .key("grid-screen")
@@ -787,9 +742,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_layout_tx(on_root_layout)
         .child(top_bar(s, grid_w))
         .child(body)
-        .child(statusbar::view(s, cx))
+        .child(match &s.pick {
+            Some(pick) => pickbar::view(s, pick),
+            None => statusbar::view(s, cx),
+        })
         .on_background_press(|s: &mut State, tx: &mut Tx| s.apply(Action::CloseMenu, tx));
     if let Some(menu) = context_menu(s) {
+        screen = screen.child(menu);
+    }
+    if let Some(menu) = list::column_menu(s) {
         screen = screen.child(menu);
     }
     screen
@@ -798,11 +759,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Entry, Screen, Tier};
+    use crate::types::{Entry, Slot, Tier, Want};
+    use crate::ui::tile::{best_slot, tile_error};
+    use crate::zoom::want_for;
     use rune::{Env, Mods, Runtime, WheelEvent};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::ops::Range;
-    use std::path::PathBuf;
+    use std::path::Path;
     use std::sync::Arc;
 
     fn make_entry(dir: &Path, index: usize, name: &str, kind: Kind) -> Entry {
@@ -813,6 +776,7 @@ mod tests {
             mtime: index as i64,
             taken: index as i64,
             size: 1,
+            created: None,
         }
     }
 
@@ -829,6 +793,7 @@ mod tests {
             mtime: index as i64,
             taken: index as i64,
             size: 0,
+            created: None,
         }
     }
 

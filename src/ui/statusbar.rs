@@ -130,6 +130,7 @@ mod tests {
             mtime: index as i64,
             taken: index as i64,
             size,
+            created: None,
         }
     }
 
@@ -175,6 +176,7 @@ mod tests {
                 mtime: 0,
                 taken: 0,
                 size: 0,
+                created: None,
             },
             file(&dir, 0, 1_000),
             file(&dir, 1, 2 * 1024 * 1024),

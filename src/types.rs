@@ -1,4 +1,6 @@
 //! Shared types. Fixed contract: see plans/fondly.md.
+use crate::listing::{Column, Layout};
+use crate::naming::NewKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,6 +11,8 @@ pub enum Kind {
     /// A subfolder of the current folder, shown as a tile. `size` is 0 and `mtime` is the
     /// folder's own modification time.
     Folder,
+    /// Any other file. It has no preview and the viewer passes over it.
+    Other,
 }
 
 #[derive(Clone, Debug)]
@@ -21,6 +25,8 @@ pub struct Entry {
     /// Sort date: the date in the filename if it has one, else `mtime`.
     pub taken: i64,
     pub size: u64,
+    /// Seconds since the Unix epoch, where the file system records it.
+    pub created: Option<i64>,
 }
 
 /// Longest side of a cached thumbnail, in pixels.
@@ -63,6 +69,14 @@ pub enum Sort {
     SizeAsc,
     TypeAsc,
     TypeDesc,
+    /// By `mtime`, not the date in the name.
+    ModifiedDesc,
+    ModifiedAsc,
+    CreatedDesc,
+    CreatedAsc,
+    /// By extension alone, not photos first.
+    ExtAsc,
+    ExtDesc,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,6 +85,9 @@ pub enum SortKey {
     Name,
     Size,
     Type,
+    Modified,
+    Created,
+    Ext,
 }
 
 /// The key this sort orders by.
@@ -80,6 +97,9 @@ pub fn key(sort: Sort) -> SortKey {
         Sort::NameAsc | Sort::NameDesc => SortKey::Name,
         Sort::SizeDesc | Sort::SizeAsc => SortKey::Size,
         Sort::TypeAsc | Sort::TypeDesc => SortKey::Type,
+        Sort::ModifiedDesc | Sort::ModifiedAsc => SortKey::Modified,
+        Sort::CreatedDesc | Sort::CreatedAsc => SortKey::Created,
+        Sort::ExtAsc | Sort::ExtDesc => SortKey::Ext,
     }
 }
 
@@ -87,7 +107,13 @@ pub fn key(sort: Sort) -> SortKey {
 pub fn descending(sort: Sort) -> bool {
     matches!(
         sort,
-        Sort::DateDesc | Sort::NameDesc | Sort::SizeDesc | Sort::TypeDesc
+        Sort::DateDesc
+            | Sort::NameDesc
+            | Sort::SizeDesc
+            | Sort::TypeDesc
+            | Sort::ModifiedDesc
+            | Sort::CreatedDesc
+            | Sort::ExtDesc
     )
 }
 
@@ -102,6 +128,12 @@ pub fn flipped(sort: Sort) -> Sort {
         Sort::SizeAsc => Sort::SizeDesc,
         Sort::TypeAsc => Sort::TypeDesc,
         Sort::TypeDesc => Sort::TypeAsc,
+        Sort::ModifiedDesc => Sort::ModifiedAsc,
+        Sort::ModifiedAsc => Sort::ModifiedDesc,
+        Sort::CreatedDesc => Sort::CreatedAsc,
+        Sort::CreatedAsc => Sort::CreatedDesc,
+        Sort::ExtAsc => Sort::ExtDesc,
+        Sort::ExtDesc => Sort::ExtAsc,
     }
 }
 
@@ -112,6 +144,9 @@ pub fn default_for(key: SortKey) -> Sort {
         SortKey::Name => Sort::NameAsc,
         SortKey::Size => Sort::SizeDesc,
         SortKey::Type => Sort::TypeAsc,
+        SortKey::Modified => Sort::ModifiedDesc,
+        SortKey::Created => Sort::CreatedDesc,
+        SortKey::Ext => Sort::ExtAsc,
     }
 }
 
@@ -159,6 +194,34 @@ pub enum Action {
     /// Open the tile menu at a point in window points. Grid only.
     OpenMenu(usize, [f32; 2]),
     CloseMenu,
+    /// Mark or unmark file `i` alone, as its checkbox does. Grid only.
+    ToggleCheck(usize),
+    /// Drop every mark. Grid only.
+    ClearMarks,
+    SetLayout(Layout),
+    /// Show or hide previews in the list.
+    ToggleThumbs,
+    /// Show or hide a list column.
+    ToggleColumn(Column),
+    /// Open the list header's menu at a point in window points.
+    OpenColumnMenu([f32; 2]),
+    /// Ask for a name for a new file or folder. Grid only.
+    AskNew(NewKind),
+    ConfirmNew,
+    CancelNew,
+    /// Show or hide names that start with a dot.
+    ToggleHidden,
+    /// Picker: answer the app with the current choice.
+    PickAccept,
+    /// Picker: close without an answer.
+    PickCancel,
+    /// Picker: replace the file it asked about.
+    PickOverwrite,
+    /// Picker: go back from the replace question.
+    PickKeep,
+    PickFilter(usize),
+    /// Picker: look at the selected photo in the viewer.
+    PickPreview,
 }
 
 #[cfg(test)]

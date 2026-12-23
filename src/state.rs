@@ -1,8 +1,14 @@
 //! App state and every change to it. Card S4b.
 use crate::loader::{BUDGET_BYTES, Job, Loader, offscreen_bytes};
-use crate::types::{Action, Entry, Screen, Slot, SlotKey, Sort, Want};
+use crate::details::{self, Detail};
+use crate::listing::{self, Column, DEFAULT_COLUMNS, Layout, Prefs};
+use crate::marquee::Marquee;
+use crate::naming::{self, Naming};
+use crate::pick::{self, Pick};
+use crate::pick_state;
+use crate::types::{Action, Entry, Kind, Screen, Slot, SlotKey, Sort, Tier, Want};
 use crate::zoom::{DEFAULT_CELL, MIN_CELL, View, actual_size, step, want_for, zoom_at};
-use rune::{TrashError, Tx};
+use rune::{TextEdit, TrashError, Tx};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::ops::Range;
@@ -47,7 +53,13 @@ fn clears_marked(action: &Action) -> bool {
             | Action::First
             | Action::Last
             | Action::Type(_)
+            | Action::ClearMarks
     )
+}
+
+/// Whether the viewer can show this entry.
+fn viewable(entry: &Entry) -> bool {
+    matches!(entry.kind, Kind::Image | Kind::Video)
 }
 
 /// `$HOME`, read once per call so tests can pass their own.
@@ -124,8 +136,35 @@ pub struct State {
     /// The open tile menu: its entry and where it was asked for.
     pub menu: Option<Menu>,
     pub error: Option<String>,
+    pub layout: Layout,
+    /// Whether list rows show previews.
+    pub list_thumbs: bool,
+    /// The list's columns. `Name` is always there.
+    pub columns: Vec<Column>,
+    /// Lengths and item counts read so far for this folder.
+    pub details: HashMap<Arc<Path>, Detail>,
+    /// Where the open column menu was asked for.
+    pub col_menu: Option<[f32; 2]>,
+    /// Where view choices are saved. `None` in tests and snapshots.
+    pub prefs_file: Option<PathBuf>,
+    /// Whether names that start with a dot are listed.
+    pub show_hidden: bool,
+    /// Whether the user chose `selected`, rather than it being the default for a new folder.
+    pub picked: bool,
+    /// The drag box, while one is being drawn.
+    pub marquee: Option<Marquee>,
+    /// The open New file or New folder dialog.
+    pub naming: Option<Naming>,
+    /// The text in that dialog.
+    pub name_edit: TextEdit,
+    /// What an app asked for, when this window is its picker.
+    pub pick: Option<Pick>,
+    /// The file name in a Save picker.
+    pub pick_name: TextEdit,
     /// `None` in tests and snapshots.
     pub loader: Option<Loader>,
+    /// `None` in tests and snapshots.
+    pub details_worker: Option<details::Worker>,
 }
 
 impl State {
@@ -162,7 +201,21 @@ impl State {
             confirm_delete: None,
             menu: None,
             error: None,
+            layout: Layout::Grid,
+            list_thumbs: true,
+            columns: DEFAULT_COLUMNS.to_vec(),
+            details: HashMap::new(),
+            col_menu: None,
+            prefs_file: None,
+            show_hidden: false,
+            picked: false,
+            marquee: None,
+            naming: None,
+            name_edit: TextEdit::new(""),
+            pick: None,
+            pick_name: TextEdit::new(""),
             loader: None,
+            details_worker: None,
         }
     }
 
@@ -170,6 +223,47 @@ impl State {
     pub fn request(&self) {
         if let Some(loader) = &self.loader {
             loader.replace(self.jobs());
+        }
+        details::request(self);
+    }
+
+    /// The view choices to save and load.
+    pub fn prefs(&self) -> Prefs {
+        Prefs {
+            layout: self.layout,
+            thumbs: self.list_thumbs,
+            sort: self.sort,
+            columns: self.columns.clone(),
+        }
+    }
+
+    pub fn set_prefs(&mut self, prefs: Prefs) {
+        self.layout = prefs.layout;
+        self.list_thumbs = prefs.thumbs;
+        self.sort = prefs.sort;
+        self.columns = prefs.columns;
+    }
+
+    fn save_prefs(&mut self) {
+        if let Some(file) = &self.prefs_file
+            && let Err(error) = listing::save_prefs(file, &self.prefs())
+        {
+            self.error = Some(format!("couldn't save the view choices: {error}"));
+        }
+    }
+
+    /// Whether several files may be marked: always, except in a picker that takes one.
+    pub fn multi(&self) -> bool {
+        self.pick.as_ref().is_none_or(|pick| pick.multiple)
+    }
+
+    /// The nearest photo or video from `from` in the direction of `step`, not counting `from`.
+    pub fn neighbour(&self, from: usize, step: i32) -> Option<usize> {
+        let len = self.entries.len();
+        if step >= 0 {
+            (from.saturating_add(1)..len).find(|&i| viewable(&self.entries[i]))
+        } else {
+            (0..from.min(len)).rev().find(|&i| viewable(&self.entries[i]))
         }
     }
 
@@ -188,7 +282,10 @@ impl State {
     }
 
     fn grid_want(&self) -> Want {
-        want_for(self.cell, self.scale)
+        match self.layout {
+            Layout::Grid => want_for(self.cell, self.scale),
+            Layout::List => Want::Thumb(Tier::Normal),
+        }
     }
 
     fn jobs(&self) -> Vec<Job> {
@@ -199,6 +296,9 @@ impl State {
         let mut seen = HashSet::new();
         let mut push =
             |path: &Arc<Path>, mtime: i64, kind: crate::types::Kind, want: Want| -> bool {
+                if kind == Kind::Other {
+                    return false;
+                }
                 let key = (path.clone(), want);
                 if self.slots.contains_key(&key) || !seen.insert(key) {
                     return false;
@@ -212,6 +312,7 @@ impl State {
                 true
             };
         match self.screen {
+            Screen::Grid if self.layout == Layout::List && !self.list_thumbs => {}
             Screen::Grid => {
                 let want = self.grid_want();
                 let len = self.entries.len();
@@ -252,13 +353,11 @@ impl State {
                 let want = Want::Px(px);
                 let e = &self.entries[current];
                 push(&e.path, e.mtime, e.kind, want);
-                if current + 1 < len {
-                    let e = &self.entries[current + 1];
-                    push(&e.path, e.mtime, e.kind, want);
-                }
-                if current > 0 {
-                    let e = &self.entries[current - 1];
-                    push(&e.path, e.mtime, e.kind, want);
+                for step in [1, -1] {
+                    if let Some(at) = self.neighbour(current, step) {
+                        let e = &self.entries[at];
+                        push(&e.path, e.mtime, e.kind, want);
+                    }
                 }
                 if self.view.zoom > 1.0 || self.actual_pending {
                     let e = &self.entries[current];
@@ -278,15 +377,36 @@ impl State {
         {
             return;
         }
+        if self.naming.is_some()
+            && !matches!(
+                action,
+                Action::ConfirmNew | Action::CancelNew | Action::Rescan
+            )
+        {
+            return;
+        }
+        if self.pick.as_ref().is_some_and(|pick| pick.overwrite.is_some())
+            && !matches!(
+                action,
+                Action::PickOverwrite | Action::PickKeep | Action::Rescan
+            )
+        {
+            return;
+        }
         if clears_typed(&action) {
             self.typed.clear();
             self.typed_until = None;
         }
         if clears_marked(&action) {
             self.marked.clear();
+            // Only a plain click, below, chooses a file for the next Ctrl+click.
+            self.picked = false;
         }
         if !matches!(action, Action::OpenMenu(..)) {
             self.menu = None;
+        }
+        if !matches!(action, Action::OpenColumnMenu(_)) {
+            self.col_menu = None;
         }
         match action {
             Action::Type(text) => self.type_text(&text, tx),
@@ -310,10 +430,21 @@ impl State {
             }
             Action::ActualSize => self.actual_size(),
             Action::Move(by) => self.move_by(by, tx),
-            Action::Row(rows) => self.move_by(rows.saturating_mul(self.cols as i32), tx),
+            Action::Row(rows) => {
+                let cols = match self.layout {
+                    Layout::Grid => self.cols as i32,
+                    Layout::List => 1,
+                };
+                self.move_by(rows.saturating_mul(cols), tx)
+            }
             Action::First => self.select(0, tx),
             Action::Last => self.select(self.entries.len().saturating_sub(1), tx),
-            Action::Select(i) => self.select(i, tx),
+            Action::Select(i) => {
+                self.select(i, tx);
+                self.anchor = self.selected;
+                self.picked = true;
+            }
+            Action::Open if self.pick.is_some() => pick_state::open(self, tx),
             Action::Open => self.open(tx),
             Action::Back => self.back(tx),
             Action::Parent => {
@@ -338,26 +469,42 @@ impl State {
             }
             Action::FullScreen => tx.toggle_full_screen(),
             Action::Sidebar => self.sidebar = !self.sidebar,
+            // An app asked for a file: this is no place to delete one.
+            Action::AskDelete if self.pick.is_some() => {}
             Action::AskDelete => {
                 if self.screen == Screen::Viewer {
                     if let Some(e) = self.entries.get(self.selected)
-                        && e.kind != crate::types::Kind::Folder
+                        && e.kind != Kind::Folder
                     {
                         self.confirm_delete = Some(vec![e.path.clone()]);
                     }
                 } else if !self.marked.is_empty() {
                     self.confirm_delete = Some(self.marked.clone());
                 } else if let Some(e) = self.entries.get(self.selected)
-                    && e.kind != crate::types::Kind::Folder
+                    && e.kind != Kind::Folder
                 {
                     self.confirm_delete = Some(vec![e.path.clone()]);
                 }
             }
             Action::ConfirmDelete => self.confirm_delete(tx),
             Action::CancelDelete => self.confirm_delete = None,
-            Action::ToggleMark(i) => self.toggle_mark(i, tx),
+            Action::ToggleMark(i) | Action::ToggleCheck(i) | Action::MarkTo(i) if !self.multi() => {
+                self.select(i, tx)
+            }
+            Action::ToggleMark(i) => {
+                self.mark_picked(i);
+                self.picked = false;
+                self.toggle_mark(i, tx);
+            }
+            Action::ToggleCheck(i) => {
+                self.picked = false;
+                self.toggle_mark(i, tx);
+            }
             Action::MarkTo(i) => self.mark_to(i, tx),
+            Action::MarkAll if !self.multi() => {}
             Action::MarkAll => self.mark_all(),
+            // The clear above did it.
+            Action::ClearMarks => {}
             Action::OpenMenu(i, [x, y]) => {
                 self.menu = None;
                 if self.screen == Screen::Grid && i < self.entries.len() {
@@ -373,6 +520,58 @@ impl State {
                 self.show_folders = !self.show_folders;
                 self.relist(self.sort);
             }
+            Action::ToggleHidden => {
+                self.show_hidden = !self.show_hidden;
+                self.relist(self.sort);
+            }
+            Action::SetLayout(layout) => {
+                self.layout = layout;
+                self.save_prefs();
+                self.request();
+                self.keep_selection_in_view(tx);
+            }
+            Action::ToggleThumbs => {
+                self.list_thumbs = !self.list_thumbs;
+                self.save_prefs();
+                self.request();
+            }
+            Action::ToggleColumn(Column::Name) => {}
+            Action::ToggleColumn(column) => {
+                if let Some(at) = self.columns.iter().position(|shown| *shown == column) {
+                    self.columns.remove(at);
+                } else {
+                    self.columns.push(column);
+                }
+                self.save_prefs();
+                self.request();
+            }
+            Action::OpenColumnMenu(at) => self.col_menu = Some(at),
+            Action::AskNew(kind) => {
+                if self.screen == Screen::Grid {
+                    naming::ask(self, kind, tx);
+                }
+            }
+            Action::ConfirmNew => naming::confirm(self, tx),
+            Action::CancelNew => naming::cancel(self),
+            Action::PickAccept => pick_state::accept(self, tx),
+            Action::PickCancel => pick_state::cancel(self, tx),
+            Action::PickOverwrite => pick_state::overwrite(self, tx),
+            Action::PickKeep => pick_state::keep(self),
+            Action::PickFilter(index) => pick_state::filter(self, index),
+            Action::PickPreview => pick_state::preview(self),
+        }
+    }
+
+    /// Ctrl+click on a second file marks the one clicked before it too, as file managers do. The
+    /// tile a folder opens on was never clicked, so it is not added.
+    fn mark_picked(&mut self, next: usize) {
+        if !self.marked.is_empty() || !self.picked || next == self.selected {
+            return;
+        }
+        if let Some(e) = self.entries.get(self.selected)
+            && e.kind != Kind::Folder
+        {
+            self.marked.push(e.path.clone());
         }
     }
 
@@ -408,7 +607,7 @@ impl State {
         let Some(e) = self.entries.get(self.selected) else {
             return;
         };
-        if e.kind == crate::types::Kind::Folder {
+        if e.kind == Kind::Folder {
             return;
         }
         let path = e.path.clone();
@@ -428,7 +627,7 @@ impl State {
         let index = index.min(last);
         let anchor = self.anchor.min(last);
         for e in &self.entries[anchor.min(index)..=anchor.max(index)] {
-            if e.kind != crate::types::Kind::Folder
+            if e.kind != Kind::Folder
                 && !self.marked.iter().any(|marked| marked == &e.path)
             {
                 self.marked.push(e.path.clone());
@@ -442,18 +641,18 @@ impl State {
         self.marked = self
             .entries
             .iter()
-            .filter(|e| e.kind != crate::types::Kind::Folder)
+            .filter(|e| e.kind != Kind::Folder)
             .map(|e| e.path.clone())
             .collect();
     }
 
     /// Keeps marks for listed files only, in entry order.
-    fn sync_marks(&mut self) {
+    pub(crate) fn sync_marks(&mut self) {
         self.marked = self
             .entries
             .iter()
             .filter(|e| {
-                e.kind != crate::types::Kind::Folder
+                e.kind != Kind::Folder
                     && self.marked.iter().any(|marked| marked == &e.path)
             })
             .map(|e| e.path.clone())
@@ -578,38 +777,44 @@ impl State {
 
     fn move_by(&mut self, by: i32, tx: &mut Tx) {
         let before = self.selected;
-        let last = self.entries.len().saturating_sub(1);
-        let floor = self.floor();
-        let next = if by >= 0 {
-            self.selected.saturating_add(by as usize).min(last)
-        } else {
-            self.selected.saturating_sub(by.unsigned_abs() as usize)
-        };
-        self.selected = next.min(last).max(floor);
-        self.after_navigation(before, tx);
-    }
-
-    fn select(&mut self, index: usize, tx: &mut Tx) {
-        let before = self.selected;
-        let last = self.entries.len().saturating_sub(1);
-        self.selected = index.min(last).max(self.floor());
-        self.after_navigation(before, tx);
-    }
-
-    /// The index of the first entry that is not a folder, or 0.
-    fn first_file(&self) -> usize {
-        self.entries
-            .iter()
-            .position(|e| e.kind != crate::types::Kind::Folder)
-            .unwrap_or(0)
-    }
-
-    /// The lowest index selection may take: the first file in the viewer, otherwise 0.
-    fn floor(&self) -> usize {
         if self.screen == Screen::Viewer {
-            self.first_file()
+            for _ in 0..by.unsigned_abs() {
+                match self.neighbour(self.selected, by.signum()) {
+                    Some(next) => self.selected = next,
+                    None => break,
+                }
+            }
         } else {
-            0
+            let last = self.entries.len().saturating_sub(1);
+            self.selected = if by >= 0 {
+                self.selected.saturating_add(by as usize).min(last)
+            } else {
+                self.selected
+                    .saturating_sub(by.unsigned_abs() as usize)
+                    .min(last)
+            };
+        }
+        self.after_navigation(before, tx);
+    }
+
+    /// Selects entry `index`, or in the viewer the photo or video nearest to it.
+    pub(crate) fn select(&mut self, index: usize, tx: &mut Tx) {
+        let before = self.selected;
+        self.selected = index.min(self.entries.len().saturating_sub(1));
+        self.settle_viewer();
+        self.after_navigation(before, tx);
+    }
+
+    /// Moves the viewer off an entry it cannot show, to the next one it can or else the one before.
+    fn settle_viewer(&mut self) {
+        if self.screen == Screen::Viewer
+            && let Some(e) = self.entries.get(self.selected)
+            && !viewable(e)
+            && let Some(at) = self
+                .neighbour(self.selected, 1)
+                .or_else(|| self.neighbour(self.selected, -1))
+        {
+            self.selected = at;
         }
     }
 
@@ -631,17 +836,15 @@ impl State {
 
     /// Keeps `Px` slots only for the current photo and its neighbours.
     fn prune_px(&mut self) {
-        let keep: Vec<Arc<Path>> = if self.entries.is_empty() {
-            Vec::new()
-        } else {
-            let len = self.entries.len();
-            let first = self.selected.saturating_sub(1);
-            let last = (self.selected + 1).min(len - 1);
-            self.entries[first..=last]
-                .iter()
-                .map(|e| e.path.clone())
-                .collect()
-        };
+        let keep: Vec<Arc<Path>> = [
+            Some(self.selected),
+            self.neighbour(self.selected, -1),
+            self.neighbour(self.selected, 1),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|at| self.entries.get(at).map(|e| e.path.clone()))
+        .collect();
         self.slots.retain(|(path, want), _| {
             !matches!(want, Want::Px(_)) || keep.iter().any(|kept| kept == path)
         });
@@ -652,6 +855,14 @@ impl State {
             .retain(|(_, want), _| !matches!(want, Want::Px(_)));
     }
 
+    /// Shows the selected photo in the viewer.
+    pub(crate) fn show_viewer(&mut self) {
+        self.screen = Screen::Viewer;
+        self.actual_pending = false;
+        self.view = View::default();
+        self.request();
+    }
+
     fn open(&mut self, tx: &mut Tx) {
         let Some(e) = self.entries.get(self.selected) else {
             return;
@@ -659,18 +870,13 @@ impl State {
         let kind = e.kind;
         let path = e.path.clone();
         match kind {
-            crate::types::Kind::Image => {
-                self.screen = Screen::Viewer;
-                self.actual_pending = false;
-                self.view = View::default();
-                self.request();
-            }
-            crate::types::Kind::Video => {
+            Kind::Image => self.show_viewer(),
+            Kind::Video | Kind::Other => {
                 if let Err(error) = tx.open_path(path.as_ref()) {
                     self.error = Some(format!("couldn't open {}: {error}", path.display()));
                 }
             }
-            crate::types::Kind::Folder => self.go(path.to_path_buf()),
+            Kind::Folder => self.go(path.to_path_buf()),
         }
     }
 
@@ -688,7 +894,7 @@ impl State {
     }
 
     /// Opens `dir` and records it in `history`, dropping the entries ahead of `history_at`.
-    fn go(&mut self, dir: PathBuf) {
+    pub(crate) fn go(&mut self, dir: PathBuf) {
         if !self.load(dir.clone()) {
             return;
         }
@@ -720,6 +926,9 @@ impl State {
                 self.slots.clear();
                 self.actual_pending = false;
                 self.marked.clear();
+                self.marquee = None;
+                self.details.clear();
+                self.picked = false;
                 self.anchor = 0;
                 self.confirm_delete = None;
                 self.error = None;
@@ -775,13 +984,14 @@ impl State {
         }
         if self.relist(sort) {
             self.sort = sort;
+            self.save_prefs();
         }
     }
 
     /// Lists `self.dir` again with `sort`, keeping the selection by path and asking the loader.
     ///
     /// Returns true when the listing worked.
-    fn relist(&mut self, sort: Sort) -> bool {
+    pub(crate) fn relist(&mut self, sort: Sort) -> bool {
         let selected = self.entries.get(self.selected).map(|e| e.path.clone());
         let anchor = self.entries.get(self.anchor).map(|e| e.path.clone());
         match self.list(&self.dir, sort) {
@@ -812,7 +1022,10 @@ impl State {
 
     /// Lists `dir` for the grid: the folder paths for `subdirs` and what `show_folders` shows.
     fn list(&self, dir: &Path, sort: Sort) -> io::Result<(Vec<PathBuf>, Vec<Entry>)> {
-        let (folders, files) = crate::fsmodel::list_full(dir, sort)?;
+        let (folders, mut files) = crate::fsmodel::list_with(dir, sort, self.show_hidden)?;
+        if let Some(pick) = &self.pick {
+            files.retain(|e| pick::shows(pick, e));
+        }
         let subdirs = folders.iter().map(|e| e.path.to_path_buf()).collect();
         Ok((
             subdirs,
@@ -903,6 +1116,7 @@ impl State {
                 if removed > 0 {
                     let after = indices[removed - 1] + 1 - removed;
                     self.selected = after.min(self.entries.len().saturating_sub(1));
+                    self.settle_viewer();
                     self.sync_marks();
                     self.request();
                 }
@@ -921,7 +1135,7 @@ impl State {
 mod tests {
     use super::*;
     use crate::loader::{Delivery, deliver};
-    use crate::types::{Kind, Tier, Want};
+    use crate::types::{Tier, Want};
     use rune::{Pixels, TrashError};
     use std::fs;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -2535,6 +2749,99 @@ mod tests {
             assert_eq!(s.history_at, 99);
             assert_eq!(s.history[0], dirs[10], "the oldest folders fall off");
             assert_eq!(s.history.last(), dirs.last());
+        }
+    }
+
+    /// Rules the file picker cards share.
+    mod shared {
+        use super::*;
+
+        fn entry(name: &str, kind: Kind) -> Entry {
+            Entry {
+                path: Arc::from(Path::new("/t").join(name)),
+                name: Arc::from(name),
+                kind,
+                mtime: 0,
+                taken: 0,
+                size: 1,
+                created: None,
+            }
+        }
+
+        fn mixed() -> State {
+            let mut s = State::new(PathBuf::from("/t"));
+            s.entries = vec![
+                entry("album", Kind::Folder),
+                entry("a.zip", Kind::Other),
+                entry("b.jpg", Kind::Image),
+                entry("c.md", Kind::Other),
+                entry("d.jpg", Kind::Image),
+                entry("e.txt", Kind::Other),
+            ];
+            s.visible = 0..6;
+            s
+        }
+
+        #[test]
+        fn viewer_skips_other_files() {
+            let mut s = mixed();
+            let mut tx = Tx::default();
+            s.selected = 2;
+            s.screen = Screen::Viewer;
+            s.apply(Action::Move(1), &mut tx);
+            assert_eq!(s.selected, 4);
+            s.apply(Action::Move(1), &mut tx);
+            assert_eq!(s.selected, 4, "nothing to show after the last photo");
+            s.apply(Action::First, &mut tx);
+            assert_eq!(s.selected, 2);
+            s.apply(Action::Last, &mut tx);
+            assert_eq!(s.selected, 4);
+        }
+
+        #[test]
+        fn other_files_ask_for_no_preview() {
+            let jobs = mixed().jobs();
+            assert_eq!(jobs.len(), 3, "a folder and two photos");
+            assert!(jobs.iter().all(|job| job.kind != Kind::Other));
+        }
+
+        #[test]
+        fn a_plain_list_asks_for_no_previews() {
+            let mut s = mixed();
+            s.layout = Layout::List;
+            assert_eq!(s.jobs().len(), 3);
+            s.list_thumbs = false;
+            assert!(s.jobs().is_empty());
+        }
+
+        #[test]
+        fn click_then_ctrl_click_marks_both() {
+            let mut s = mixed();
+            let mut tx = Tx::default();
+            s.apply(Action::Select(1), &mut tx);
+            s.apply(Action::ToggleMark(3), &mut tx);
+            assert_eq!(marked_names(&s), ["a.zip", "c.md"]);
+        }
+
+        #[test]
+        fn an_unmarked_file_stays_unmarked() {
+            let mut s = mixed();
+            let mut tx = Tx::default();
+            s.apply(Action::Select(1), &mut tx);
+            s.apply(Action::ToggleMark(1), &mut tx);
+            s.apply(Action::ToggleMark(1), &mut tx);
+            assert!(s.marked.is_empty());
+            s.apply(Action::ToggleMark(3), &mut tx);
+            assert_eq!(marked_names(&s), ["c.md"]);
+        }
+
+        #[test]
+        fn the_default_selection_is_not_added() {
+            let mut s = mixed();
+            let mut tx = Tx::default();
+            s.selected = 1;
+            s.apply(Action::ToggleMark(3), &mut tx);
+            assert_eq!(marked_names(&s), ["c.md"]);
         }
     }
 }

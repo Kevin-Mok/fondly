@@ -1,5 +1,10 @@
 pub mod grid;
+pub mod list;
+pub mod naming;
+pub mod pickbar;
+pub mod select;
 pub mod sidebar;
 pub mod statusbar;
 pub mod theme;
+pub mod tile;
 pub mod viewer;

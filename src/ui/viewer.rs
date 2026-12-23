@@ -481,6 +481,7 @@ mod tests {
             mtime: 0,
             taken: 0,
             size: 1,
+            created: None,
         }
     }
 

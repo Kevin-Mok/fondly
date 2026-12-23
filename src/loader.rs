@@ -186,6 +186,7 @@ impl Queues {
                 Kind::Image => self.photos.push_back(job),
                 Kind::Video => self.videos.push_back(job),
                 Kind::Folder => self.folders.push_back(job),
+                Kind::Other => {}
             }
         }
     }
@@ -607,7 +608,7 @@ fn cache_tree_run(
                         Kind::Video => video_tx.send((file, mtime)).is_ok(),
                         Kind::Image => photo_tx.send((file, mtime)).is_ok(),
                         // `Walk` yields files only
-                        Kind::Folder => false,
+                        Kind::Folder | Kind::Other => false,
                     };
                     if !sent {
                         break;
@@ -1401,6 +1402,7 @@ mod tests {
             mtime: 1,
             taken: 1,
             size: 1,
+            created: None,
         }
     }
 
