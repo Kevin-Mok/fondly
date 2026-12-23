@@ -411,6 +411,29 @@ fn bar_button(key: &'static str, caption: &'static str, label: &'static str, act
         .child(text(caption).font(type_::LABEL).color(theme::text()))
 }
 
+/// A Back or Forward button: `bar_button` when it leads somewhere, a muted caption otherwise.
+fn nav_button(
+    key: &'static str,
+    caption: &'static str,
+    label: &'static str,
+    action: Action,
+    enabled: bool,
+) -> El {
+    if enabled {
+        return bar_button(key, caption, label, action);
+    }
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(false)
+        .h_full()
+        .px(8.0)
+        .center()
+        .radius(theme::RADIUS)
+        .child(text(caption).font(type_::LABEL).color(theme::muted()))
+}
+
 /// A zoom button, which also reveals the selected tile after the step.
 fn zoom_button(key: &'static str, caption: &'static str, label: &'static str, up: bool) -> El {
     row()
@@ -589,6 +612,20 @@ fn top_bar(s: &State, grid_w: f32) -> El {
         .center_y()
         .fill(theme::surface())
         .border_sides([0.0, 0.0, 1.0, 0.0], theme::border())
+        .child(nav_button(
+            "nav-back",
+            "‹",
+            "Back",
+            Action::HistoryBack,
+            s.history_at > 0,
+        ))
+        .child(nav_button(
+            "nav-forward",
+            "›",
+            "Forward",
+            Action::HistoryForward,
+            s.history_at + 1 < s.history.len(),
+        ))
         .child(bar_button(
             "up",
             "Up",
@@ -1149,5 +1186,46 @@ mod tests {
         let (tile, _) = rt.presented(&key).expect("tile");
         assert!(tile[0] >= theme::SIDEBAR_W + theme::GAP - 0.5, "{tile:?}");
         assert!(tile[1] >= theme::TOP_BAR_H + theme::GAP - 0.5, "{tile:?}");
+    }
+
+    /// The card's own tests, under a `history` module so `cargo test history` runs them all.
+    mod history {
+        use super::*;
+
+        /// Whether the element `key` accepts keyboard focus, or `None` if it is not mounted.
+        fn focusable(rt: &Runtime<State>, key: &str) -> Option<bool> {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.focusable)
+        }
+
+        #[test]
+        fn back_and_forward_buttons_follow_history() {
+            let dir = temp_dir("nav-history");
+            let album = dir.join("album");
+            std::fs::create_dir_all(&album).expect("create folder");
+            std::fs::write(dir.join("a.jpg"), [0u8; 3]).expect("write file");
+            let s = State::new(dir.clone());
+            let mut rt = Runtime::new(s, view, (1_000.0, 700.0), Env::new(true, 1.0));
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert_eq!(focusable(&rt, "nav-back"), Some(false), "at the start");
+            assert_eq!(focusable(&rt, "nav-forward"), Some(false), "at the start");
+            let target = album.clone();
+            rt.update(|s, tx| s.apply(Action::Go(target), tx));
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert_eq!(
+                focusable(&rt, "nav-back"),
+                Some(true),
+                "Back leads somewhere after a second Go"
+            );
+            rt.click("nav-back");
+            assert_eq!(rt.state.dir, dir, "the button went back");
+            assert_eq!(focusable(&rt, "nav-forward"), Some(true), "Forward leads on");
+        }
     }
 }

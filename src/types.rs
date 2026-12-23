@@ -75,6 +75,10 @@ pub enum Action {
     Open,
     Back,
     Parent,
+    /// Open the folder visited before this one. Grid only.
+    HistoryBack,
+    /// Open the folder visited after this one. Grid only.
+    HistoryForward,
     Go(PathBuf),
     RotateCw,
     RotateCcw,

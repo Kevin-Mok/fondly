@@ -35,6 +35,20 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let action = match &ev.key {
+        // Alt+Left and Alt+Right walk the folder history, in the grid only.
+        Key::Left if ev.mods.alt => {
+            if s.screen != Screen::Grid {
+                return false;
+            }
+            Action::HistoryBack
+        }
+        Key::Right if ev.mods.alt => {
+            if s.screen != Screen::Grid {
+                return false;
+            }
+            Action::HistoryForward
+        }
+        Key::Function(5) => Action::Rescan,
         Key::Left => Action::Move(-1),
         Key::Right => Action::Move(1),
         Key::Up if s.screen == Screen::Grid => Action::Row(-1),
@@ -456,5 +470,73 @@ mod tests {
         assert!(!used);
         assert!(tx.cold().is_none());
         assert_eq!(s.view, before);
+    }
+
+    /// The card's own tests, under a `history` module so `cargo test history` runs them all.
+    mod history {
+        use super::*;
+
+        fn alt(k: Key) -> KeyEvent {
+            KeyEvent {
+                key: k,
+                mods: Mods::ALT,
+            }
+        }
+
+        #[test]
+        fn alt_left_and_alt_right_walk_history_in_the_grid() {
+            let tmp = TempDir::new("hist-arrows");
+            let album = tmp.dir("album");
+            tmp.file("z.jpg", 1_700_000_100);
+            tmp.file("album/a.jpg", 1_700_000_101);
+            tmp.file("album/b.jpg", 1_700_000_102);
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            let mut tx = Tx::default();
+            s.apply(Action::Go(tmp.path().to_path_buf()), &mut tx);
+            let (used, _) = press(&mut s, alt(Key::Left));
+            assert!(used);
+            assert_eq!(s.dir, tmp.path(), "Back at the start goes nowhere");
+            s.apply(Action::Go(album.clone()), &mut tx);
+            assert_eq!(s.dir, album);
+            let (used, _) = press(&mut s, alt(Key::Left));
+            assert!(used, "Alt+Left was left to the app");
+            assert_eq!(s.dir, tmp.path(), "Alt+Left went back");
+            assert_eq!(&*s.entries[s.selected].path, album.as_path());
+            let (used, _) = press(&mut s, alt(Key::Right));
+            assert!(used, "Alt+Right was left to the app");
+            assert_eq!(s.dir, album, "Alt+Right went forward");
+            assert_eq!(s.selected, 0);
+            assert_eq!(&*s.entries[0].name, "a.jpg");
+        }
+
+        #[test]
+        fn alt_arrows_do_nothing_in_the_viewer() {
+            let tmp = TempDir::new("hist-viewer");
+            tmp.file("a.jpg", 1_700_000_100);
+            let mut s = state_at(tmp.path(), &["a.jpg"]);
+            let mut tx = Tx::default();
+            s.apply(Action::Open, &mut tx);
+            assert_eq!(s.screen, Screen::Viewer);
+            let (used, _) = press(&mut s, alt(Key::Left));
+            assert!(!used, "the viewer leaves Alt+Left free");
+            assert_eq!(s.selected, 0);
+            let (used, _) = press(&mut s, alt(Key::Right));
+            assert!(!used, "the viewer leaves Alt+Right free");
+            assert_eq!(s.selected, 0);
+            assert_eq!(s.history_at, 0);
+        }
+
+        #[test]
+        fn f5_lists_the_folder_again() {
+            let tmp = TempDir::new("hist-f5");
+            tmp.file("a.jpg", 1_700_000_100);
+            let mut s = state_at(tmp.path(), &["a.jpg"]);
+            tmp.file("b.jpg", 1_700_000_200);
+            let (used, _) = press(&mut s, key(Key::Function(5)));
+            assert!(used, "F5 was left to the app");
+            assert_eq!(s.entries.len(), 2, "the new file was listed");
+            assert_eq!(&*s.entries[1].name, "b.jpg");
+        }
     }
 }

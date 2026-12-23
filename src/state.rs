@@ -12,6 +12,8 @@ use std::sync::Arc;
 const VIEWER_STEP: f32 = 1.2;
 /// The viewer never zooms past this.
 const VIEWER_MAX: f32 = 32.0;
+/// Most folders the history keeps, oldest dropped first.
+const HISTORY_LEN: usize = 100;
 
 /// `$HOME`, read once per call so tests can pass their own.
 fn home_dir() -> PathBuf {
@@ -37,6 +39,9 @@ pub struct State {
     pub root: Option<PathBuf>,
     pub dir: PathBuf,
     pub subdirs: Vec<PathBuf>,
+    /// Folders visited, oldest first. `history_at` is the one shown.
+    pub history: Vec<PathBuf>,
+    pub history_at: usize,
     pub entries: Vec<Entry>,
     pub bookmarks: Vec<(String, PathBuf)>,
     pub sort: Sort,
@@ -74,10 +79,13 @@ pub struct State {
 impl State {
     /// An empty grid for `dir`. Does not read the disk.
     pub fn new(dir: PathBuf) -> Self {
+        let history = vec![dir.clone()];
         State {
             root: None,
             dir,
             subdirs: Vec::new(),
+            history,
+            history_at: 0,
             entries: Vec::new(),
             bookmarks: Vec::new(),
             sort: Sort::DateDesc,
@@ -247,6 +255,8 @@ impl State {
                     self.select(index, tx);
                 }
             }
+            Action::HistoryBack => self.history_back(tx),
+            Action::HistoryForward => self.history_forward(),
             Action::Go(dir) => self.go(dir),
             Action::RotateCw => {
                 if self.screen == Screen::Viewer {
@@ -504,7 +514,29 @@ impl State {
         }
     }
 
+    /// Opens `dir` and records it in `history`, dropping the entries ahead of `history_at`.
     fn go(&mut self, dir: PathBuf) {
+        if !self.load(dir.clone()) {
+            return;
+        }
+        self.push_history(dir);
+    }
+
+    /// Drops every entry after `history_at`, then pushes `dir` unless it is the last entry.
+    fn push_history(&mut self, dir: PathBuf) {
+        self.history.truncate(self.history_at + 1);
+        if self.history.last() != Some(&dir) {
+            self.history.push(dir);
+        }
+        if self.history.len() > HISTORY_LEN {
+            let drop = self.history.len() - HISTORY_LEN;
+            self.history.drain(..drop);
+        }
+        self.history_at = self.history.len() - 1;
+    }
+
+    /// Lists `dir` and shows it in the grid. Returns true when the folder was listed.
+    fn load(&mut self, dir: PathBuf) -> bool {
         match self.list(&dir, self.sort) {
             Ok((subdirs, entries)) => {
                 self.dir = dir;
@@ -522,10 +554,43 @@ impl State {
                     loader.fill(self.dir.clone(), deep);
                 }
                 self.request();
+                true
             }
             Err(error) => {
                 self.error = Some(format!("{}: {error}", dir.display()));
+                false
             }
+        }
+    }
+
+    /// Opens the folder before `history_at` and selects the one it left.
+    fn history_back(&mut self, tx: &mut Tx) {
+        if self.screen != Screen::Grid || self.history_at == 0 {
+            return;
+        }
+        let from = self.dir.clone();
+        let at = self.history_at;
+        self.history_at -= 1;
+        let target = self.history[self.history_at].clone();
+        if self.load(target) {
+            if let Some(index) = self.entries.iter().position(|e| e.path.as_ref() == from) {
+                self.select(index, tx);
+            }
+        } else {
+            self.history_at = at;
+        }
+    }
+
+    /// Opens the folder after `history_at`.
+    fn history_forward(&mut self) {
+        if self.screen != Screen::Grid || self.history_at + 1 >= self.history.len() {
+            return;
+        }
+        let at = self.history_at;
+        self.history_at += 1;
+        let target = self.history[self.history_at].clone();
+        if !self.load(target) {
+            self.history_at = at;
         }
     }
 
@@ -1678,5 +1743,156 @@ mod tests {
             ["060.jpg", "061.jpg", "062.jpg"],
             "evicted tiles were requested again"
         );
+    }
+
+    /// The card's own tests, under a `history` module so `cargo test history` runs them all.
+    mod history {
+        use super::*;
+
+        fn back(s: &mut State, tx: &mut Tx) {
+            s.apply(Action::HistoryBack, tx);
+        }
+
+        fn go(s: &mut State, dir: &Path, tx: &mut Tx) {
+            s.apply(Action::Go(dir.to_path_buf()), tx);
+        }
+
+        #[test]
+        fn going_pushes_history_and_drops_the_forward_entries() {
+            let tmp = TempDir::new("hist-push");
+            let a = tmp.dir("a");
+            let b = tmp.dir("b");
+            let c = tmp.dir("c");
+            fs::write(a.join("x.jpg"), [0u8; 3]).expect("write");
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            let mut tx = Tx::default();
+            go(&mut s, &a, &mut tx);
+            go(&mut s, &b, &mut tx);
+            back(&mut s, &mut tx);
+            assert_eq!(s.history, [tmp.path().to_path_buf(), a.clone(), b]);
+            assert_eq!(s.history_at, 1);
+            go(&mut s, &c, &mut tx);
+            assert_eq!(
+                s.history,
+                [tmp.path().to_path_buf(), a, c.clone()],
+                "the forward entries are dropped"
+            );
+            assert_eq!(s.history_at, 2);
+            go(&mut s, &c, &mut tx);
+            assert_eq!(s.history.len(), 3, "the same folder is not pushed twice");
+            assert_eq!(s.history_at, 2);
+        }
+
+        #[test]
+        fn back_selects_the_folder_it_came_from() {
+            let tmp = TempDir::new("hist-back");
+            let beta = tmp.dir("beta");
+            tmp.dir("alpha");
+            fs::write(beta.join("b1.jpg"), [0u8; 3]).expect("write");
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            let mut tx = Tx::default();
+            go(&mut s, &beta, &mut tx);
+            assert_eq!(s.dir, beta);
+            back(&mut s, &mut tx);
+            assert_eq!(s.dir, tmp.path(), "Back showed the parent folder");
+            assert_eq!(s.screen, Screen::Grid);
+            assert_eq!(s.history_at, 0);
+            assert_eq!(
+                &*s.entries[s.selected].path,
+                beta.as_path(),
+                "the folder it left is selected"
+            );
+        }
+
+        #[test]
+        fn forward_returns_and_selects_the_first_item() {
+            let tmp = TempDir::new("hist-forward");
+            let beta = tmp.dir("beta");
+            tmp.dir("alpha");
+            for (i, name) in ["b1.jpg", "b2.jpg"].iter().enumerate() {
+                fs::write(beta.join(name), [0u8; 3]).expect("write");
+                set_mtime(&beta.join(name), 1_700_000_100 + i as u64);
+            }
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            let mut tx = Tx::default();
+            go(&mut s, &beta, &mut tx);
+            back(&mut s, &mut tx);
+            s.apply(Action::HistoryForward, &mut tx);
+            assert_eq!(s.dir, beta, "Forward showed the folder again");
+            assert_eq!(s.history_at, 1);
+            assert_eq!(s.selected, 0);
+            assert_eq!(&*s.entries[0].name, "b1.jpg");
+        }
+
+        #[test]
+        fn history_stops_at_both_ends() {
+            let tmp = TempDir::new("hist-ends");
+            let a = tmp.dir("a");
+            fs::write(a.join("x.jpg"), [0u8; 3]).expect("write");
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            let mut tx = Tx::default();
+            back(&mut s, &mut tx);
+            assert_eq!(s.history_at, 0, "nothing to go back to at the start");
+            assert_eq!(s.dir, tmp.path());
+            go(&mut s, &a, &mut tx);
+            back(&mut s, &mut tx);
+            assert_eq!(s.dir, tmp.path());
+            back(&mut s, &mut tx);
+            assert_eq!(s.dir, tmp.path(), "Back stops at the oldest folder");
+            assert_eq!(s.history_at, 0);
+            s.apply(Action::HistoryForward, &mut tx);
+            assert_eq!(s.dir, a);
+            s.apply(Action::HistoryForward, &mut tx);
+            assert_eq!(s.dir, a, "Forward stops at the newest folder");
+            assert_eq!(s.history_at, 1);
+        }
+
+        #[test]
+        fn a_failed_listing_does_not_move_history() {
+            let tmp = TempDir::new("hist-fail");
+            let a = tmp.dir("a");
+            let b = tmp.dir("b");
+            fs::write(a.join("x.jpg"), [0u8; 3]).expect("write");
+            fs::write(b.join("y.jpg"), [0u8; 3]).expect("write");
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            let mut tx = Tx::default();
+            go(&mut s, &a, &mut tx);
+            go(&mut s, &b, &mut tx);
+            fs::remove_dir_all(&a).expect("remove the folder the history points at");
+            back(&mut s, &mut tx);
+            assert_eq!(s.dir, b, "the folder stays when the older one is gone");
+            assert_eq!(s.history_at, 2, "history did not move");
+            assert!(s.error.is_some(), "the failure is reported");
+            go(&mut s, &tmp.path().join("missing"), &mut tx);
+            assert_eq!(
+                s.history,
+                [tmp.path().to_path_buf(), a, b],
+                "a failed go is not pushed"
+            );
+            assert_eq!(s.history_at, 2);
+        }
+
+        #[test]
+        fn history_is_capped_at_100() {
+            let tmp = TempDir::new("hist-cap");
+            let dirs: Vec<PathBuf> = (0..110)
+                .map(|i| tmp.dir(&format!("d{i:03}")))
+                .collect();
+            let mut s = State::new(tmp.path().to_path_buf());
+            s.sort = Sort::NameAsc;
+            let mut tx = Tx::default();
+            for dir in &dirs {
+                go(&mut s, dir, &mut tx);
+            }
+            assert_eq!(s.history.len(), 100);
+            assert_eq!(s.history_at, 99);
+            assert_eq!(s.history[0], dirs[10], "the oldest folders fall off");
+            assert_eq!(s.history.last(), dirs.last());
+        }
     }
 }
