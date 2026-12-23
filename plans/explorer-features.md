@@ -877,7 +877,7 @@ Tick a card only after its done-check passed, its diff was read and the branch w
   adjusts one existing `src/keys.rs` test that a folder tile broke, outside the card's files,
   as the rules for counting tests allow)
 - [x] folder-loader `ebc545f`, `6 passed`, full suite 187 + 36
-- [ ] folder-grid
+- [x] folder-grid `1cf7b76`, `6 passed`, full suite 193 + 36
 - [ ] folder-scenes
 - [ ] nav-history
 - [ ] type-ahead
