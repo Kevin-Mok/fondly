@@ -13,7 +13,10 @@ in both places. The bridge is started with a stub FONDLY_BIN that writes the
 result file; the real /usr/libexec/xdg-desktop-portal then answers
 org.freedesktop.portal.FileChooser calls exactly as it would for Chrome.
 
-Run: dbus-run-session -- /usr/bin/python3 scripts/test_portal_chain.py
+The private XDG_RUNTIME_DIR keeps the document portal away from the live one.
+
+Run: XDG_RUNTIME_DIR=$(mktemp -d) dbus-run-session -- \\
+     /usr/bin/python3 scripts/test_portal_chain.py
 """
 
 from __future__ import annotations

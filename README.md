@@ -17,6 +17,12 @@ scope and performance targets. The targets have not been measured on the finishe
   photo fills the grid. Filenames are middle-truncated and hidden on very small
   tiles. Every other file type is a tile too, drawn plain with its extension in
   large text, and it sorts among the photos.
+- **List view.** `Ctrl+1` shows rows with Name, Ext, Modified, Created and Size; `Ctrl+2` goes
+  back to the grid. Click a column header to sort, and again to reverse. Right-click the header
+  to turn columns on or off, including Length and Items. **Thumbnails** (`Ctrl+T`) swaps the
+  previews for small icons.
+- **Select several files.** Drag a box from empty space, click the checkboxes, or `Ctrl`+click.
+  Hold `Ctrl` while dragging to add to the files already marked.
 - **Folder tiles.** Subfolders lead the grid in name order, each a square tile
   filled edge to edge with a mosaic of up to five photos from the folder, or
   from its first subfolder when it has none of its own. A small folder badge
@@ -84,6 +90,8 @@ A bad path prints an error and exits with status 2.
 | `Ctrl+A` | Mark every file | — |
 | `Ctrl+N`, `Ctrl+Shift+N` | Create a new file, or a new folder | — |
 | `Ctrl+H` | Show or hide hidden files | — |
+| `Ctrl+1`, `Ctrl+2` | List view, or grid view | — |
+| `Ctrl+T` | Show or hide thumbnails in the list | — |
 | `Ctrl`+click, `Shift`+click | Mark or unmark one file, mark a range | — |
 | Right-click | Open the menu for that tile | — |
 | `1`, `R`, `Shift+R` | — | 100%, rotate right, rotate left |
@@ -183,7 +191,7 @@ The portal description and the service template are in `packaging/`.
 
 In the picker, `Ctrl+N` creates a file, `Ctrl+Shift+N` creates a folder, and
 `Ctrl+H` shows or hides hidden files. `Space` previews a photo, `Enter` accepts
-a file or enters a folder, and `Esc` cancels; the bottom bar holds the name
+a file or enters a folder, `Ctrl+Enter` accepts from anywhere, and `Esc` cancels; the bottom bar holds the name
 field in a Save, the filter button, Cancel and the accept button. Delete is
 disabled in the picker. The picker starts as a list with thumbnails on, while
 the normal window starts in the grid, and each remembers its last view.
