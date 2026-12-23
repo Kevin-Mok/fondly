@@ -97,6 +97,7 @@ fn name_field(s: &State) -> El {
         .fill(theme::raised())
         .caret(theme::accent(), theme::accent().alpha(0.25))
         .on_edit(|s: &mut State| &mut s.pick_name)
+        .on_submit(|s: &mut State, tx: &mut Tx| s.apply(Action::PickAccept, tx))
 }
 
 /// A bar button: accent when it is the accept button and something can be accepted.
@@ -333,6 +334,26 @@ mod tests {
     }
 
     #[test]
+    fn enter_in_the_name_field_accepts() {
+        let dir = temp_dir("enter");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.zip"), "old").unwrap();
+        let mut rt = runtime(state(PickMode::Save, &dir, "a.zip"));
+        for _ in 0..3 {
+            rt.frame(0.0);
+        }
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.error, None);
+        let asked = rt.state.pick.as_ref().and_then(|pick| pick.overwrite.clone());
+        assert_eq!(asked, Some(dir.join("a.zip")), "Enter saves, so it asks first");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn open_bar_has_no_name_field() {
         let dir = temp_dir("open-bar");
         let mut rt = runtime(state(PickMode::Open, &dir, ""));
@@ -352,7 +373,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs pick-state"]
     fn filter_button_changes_the_grid() {
         let dir = temp_dir("filter-button");
         let mut rt = runtime(state(PickMode::Open, &dir, ""));
