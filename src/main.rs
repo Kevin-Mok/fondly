@@ -664,6 +664,53 @@ fn scene_context_menu(s: &mut State) {
     s.apply(Action::OpenMenu(2, [300.0, 240.0]), &mut tx);
 }
 
+/// A folder made for `explorer-showcase`: two albums to draw mosaics and five loose photos, so
+/// one window shows folder tiles, marks, the tile menu and the status bar together.
+fn showcase_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join("fondly-photos");
+    let _ = std::fs::remove_dir_all(&dir);
+    let copies = [
+        ("trip/01.jpg", "gradient.jpg"),
+        ("trip/02.jpg", "orientation6.jpg"),
+        ("trip/03.png", "gradient.png"),
+        ("trip/04.webp", "gradient.webp"),
+        ("trip/05.jpg", "heic-named.jpg"),
+        ("family/01.jpg", "embedded-preview.jpg"),
+        ("gradient.webp", "gradient.webp"),
+        ("heic-named.jpg", "heic-named.jpg"),
+        ("truncated.jpg", "truncated.jpg"),
+        ("one-keyframe.mp4", "one-keyframe.mp4"),
+        ("empty.jpg", "empty.jpg"),
+    ];
+    for (to, from) in copies {
+        let path = dir.join(to);
+        std::fs::create_dir_all(path.parent().expect("a file has a folder"))
+            .expect("create a showcase folder");
+        std::fs::copy(fixtures().join(from), &path).expect("copy a fixture");
+    }
+    dir
+}
+
+/// The grid at its fullest: folder tiles with mosaics, two marked photos, the tile menu open
+/// and the status bar counting everything.
+fn scene_explorer_showcase(s: &mut State) {
+    fill_from_disk(s, showcase_dir());
+    // A scene builds before the first layout, so it must say the window size itself.
+    s.win = [1200.0, 800.0];
+    let want = zoom::want_for(s.cell, s.scale);
+    preload_scene(s, want);
+    let mut tx = Tx::default();
+    for name in ["gradient.webp", "heic-named.jpg", "one-keyframe.mp4"] {
+        if let Some(at) = s.entries.iter().position(|entry| &*entry.name == name) {
+            s.apply(Action::ToggleMark(at), &mut tx);
+        }
+    }
+    // The menu opens on a file, so it shows both rows, and sits clear of the marked tiles.
+    if let Some(at) = s.entries.iter().position(|entry| &*entry.name == "truncated.jpg") {
+        s.apply(Action::OpenMenu(at, [880.0, 430.0]), &mut tx);
+    }
+}
+
 type Scene = (&'static str, fn(&mut State));
 
 static SCENES: &[Scene] = &[
@@ -677,6 +724,7 @@ static SCENES: &[Scene] = &[
     ("grid-folders-hidden", scene_grid_folders_hidden),
     ("grid-marks", scene_grid_marks),
     ("context-menu", scene_context_menu),
+    ("explorer-showcase", scene_explorer_showcase),
 ];
 
 fn scenes() -> &'static [Scene] {
@@ -998,8 +1046,40 @@ mod tests {
                 "grid-folders",
                 "grid-folders-hidden",
                 "grid-marks",
-                "context-menu"
+                "context-menu",
+                "explorer-showcase"
             ]
+        );
+    }
+
+    #[test]
+    fn explorer_showcase_scene_shows_folders_marks_and_menu() {
+        let mut state = State::new(std::env::temp_dir());
+        scene_explorer_showcase(&mut state);
+        assert_eq!(state.screen, Screen::Grid);
+        assert_eq!(
+            state.win,
+            [1200.0, 800.0],
+            "the scene leaves the window size at its default"
+        );
+        let folders = state
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == Kind::Folder)
+            .count();
+        assert_eq!(folders, 2, "two folder tiles lead the grid");
+        assert_eq!(state.marked.len(), 3, "three files are marked");
+        let menu = state.menu.expect("the tile menu is open");
+        assert!(
+            state.entries[menu.at].kind != Kind::Folder,
+            "the menu is on a file, so it has two rows"
+        );
+        assert!(
+            state
+                .entries
+                .iter()
+                .any(|entry| entry.kind == Kind::Video),
+            "a video tile shows the play badge"
         );
     }
 
