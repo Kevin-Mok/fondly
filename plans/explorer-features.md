@@ -869,7 +869,8 @@ one. No card starts after 09:30, and all work stops at 10:00.
 
 Tick a card only after its done-check passed, its diff was read and the branch was pushed.
 
-- [ ] folder-mosaic
+- [x] folder-mosaic `2329836`, `13 passed` (the 5-sample bottom row is two 1/2 panes, not two
+  1/4 panes: the listed coordinates left a quarter of the tile uncovered)
 - [ ] folder-kind
 - [ ] folder-listing
 - [ ] folder-loader
