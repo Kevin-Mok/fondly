@@ -288,6 +288,9 @@ mod tests {
         let (used, _) = press(&mut s, key(Key::Backspace));
         assert!(used);
         assert_eq!(s.dir, tmp.path(), "Backspace goes to the parent");
+        // The parent lists `inner` as a folder tile first, so pick the file to open.
+        s.selected = 1;
+        assert_eq!(s.entries[s.selected].name.as_ref(), "a.jpg");
         let mut tx = Tx::default();
         s.apply(Action::Open, &mut tx);
         assert_eq!(s.screen, Screen::Viewer);
