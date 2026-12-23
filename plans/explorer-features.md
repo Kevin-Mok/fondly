@@ -251,8 +251,8 @@ pub fn compose(samples: &[Rgba], seed: u64, side: u32) -> Option<Rgba>;
      - 4 samples: base is bento when `v < 2` and columns otherwise, mirrored when `v` is odd.
        Bento: `[(0, 0, 2/3, 2/3), (2/3, 0, 1/3, 1/3), (0, 2/3, 1/3, 1/3), (2/3, 2/3, 1/3, 1/3)]`.
        Columns: `[(0, 0, 1/3, 1), (1/3, 0, 2/3, 1/3), (1/3, 1/3, 2/3, 1/3), (1/3, 2/3, 2/3, 1/3)]`.
-     - 5 samples: base `[(0, 0, 1/2, 2/3), (1/2, 0, 1/2, 1/3), (1/2, 1/3, 1/2, 1/3), (0, 2/3, 1/4, 1/3),
-       (1/4, 2/3, 1/4, 1/3)]`. Mirror when `v` is 1 or 3. Transpose when `v` is 2 or 3.
+     - 5 samples: base `[(0, 0, 1/2, 2/3), (1/2, 0, 1/2, 1/3), (1/2, 1/3, 1/2, 1/3), (0, 2/3, 1/2, 1/3),
+       (1/2, 2/3, 1/2, 1/3)]`. Mirror when `v` is 1 or 3. Transpose when `v` is 2 or 3.
      - Assign samples to the panes in order. Each pane takes the unassigned sample whose
        `ln(aspect)` is nearest the pane's `ln(w / h)`. On a tie, the lower index.
   4. `cover`: `scale = max(w / sw, h / sh)`. `tw` is `max(1, round(sw * scale))` and `th` is
@@ -871,7 +871,8 @@ Tick a card only after its done-check passed, its diff was read and the branch w
 
 - [x] folder-mosaic `2329836`, `13 passed` (the 5-sample bottom row is two 1/2 panes, not two
   1/4 panes: the listed coordinates left a quarter of the tile uncovered)
-- [ ] folder-kind
+- [x] folder-kind `1203ee5`, `1 passed` on `src/lib.rs` and `1 passed` on
+  `src/main.rs` (the card lists one test per file, so its "2 passed on lib.rs" was a slip)
 - [ ] folder-listing
 - [ ] folder-loader
 - [ ] folder-grid
