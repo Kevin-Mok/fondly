@@ -58,9 +58,10 @@ fn best_slot<'a>(slots: &'a HashMap<SlotKey, Slot>, path: &Path, want: Want) -> 
     ready.or(failed).map(|(_, slot)| slot)
 }
 
-/// Why a tile has no picture to show, if it has none.
+/// Why a tile has no picture to show, if it has none. A folder is never empty: it says why the
+/// mosaic could not be made instead.
 fn tile_error<'a>(slots: &'a HashMap<SlotKey, Slot>, entry: &Entry, want: Want) -> Option<&'a str> {
-    if entry.size == 0 {
+    if entry.size == 0 && entry.kind != Kind::Folder {
         return Some("Empty file");
     }
     match best_slot(slots, &entry.path, want) {
@@ -255,6 +256,35 @@ fn play_badge(cell: f32) -> El {
         .child(el().size(10.0, 14.0).shape(triangle))
 }
 
+/// The folder badge: a small disc holding a folder glyph, 6 pt in from the tile's bottom-left
+/// corner once its mosaic is ready.
+fn folder_badge(cell: f32) -> El {
+    let diameter = (cell * 0.16).clamp(16.0, 26.0);
+    let width = diameter * 0.5;
+    let scale = width / 16.0;
+    let glyph = Shape::new().fill(
+        [
+            [0.0, 2.0],
+            [0.0, 12.0],
+            [16.0, 12.0],
+            [16.0, 4.0],
+            [8.0, 4.0],
+            [6.0, 2.0],
+        ]
+        .map(|[x, y]| [x * scale, y * scale]),
+        theme::text(),
+    );
+    row()
+        .key("folder-badge")
+        .absolute(6.0, cell - diameter - 6.0)
+        .size(diameter, diameter)
+        .radius(diameter * 0.5)
+        .fill(theme::surface().alpha(0.82))
+        .border(1.0, theme::border())
+        .center()
+        .child(el().size(width, 12.0 * scale).shape(glyph))
+}
+
 /// One tile: the best slot it has, a play badge for videos, its name when tiles are big enough,
 /// and the accent ring when it is selected. One press selects it; a double press opens it.
 fn tile(s: &State, i: usize) -> El {
@@ -277,6 +307,11 @@ fn tile(s: &State, i: usize) -> El {
     }
     if entry.kind == Kind::Video && error.is_none() {
         area = area.child(play_badge(cell));
+    }
+    if entry.kind == Kind::Folder
+        && matches!(best_slot(&s.slots, &entry.path, want), Some(Slot::Ready(_)))
+    {
+        area = area.child(folder_badge(cell));
     }
 
     let mut children = vec![area];
@@ -419,6 +454,28 @@ fn sort_button(key: &'static str, sort: Sort, active: bool) -> El {
         }))
 }
 
+/// The Folders toggle: a labelled button drawn like a sort choice, accent when folder tiles show.
+fn folders_toggle(show: bool) -> El {
+    row()
+        .key("toggle-folders")
+        .role("button")
+        .label(if show { "Hide folders" } else { "Show folders" })
+        .focusable(true)
+        .focus_ring(2.0, 1.0, theme::accent())
+        .h_full()
+        .px(8.0)
+        .center()
+        .radius(theme::RADIUS)
+        .press_scale(0.96)
+        .hover_fill(theme::raised())
+        .on_press(|s: &mut State, tx: &mut Tx| s.apply(Action::ToggleFolders, tx))
+        .child(text("Folders").font(type_::LABEL).color(if show {
+            theme::accent()
+        } else {
+            theme::muted()
+        }))
+}
+
 /// The zoom slider: a track with a thumb snapped to the column count. A drag picks the nearest
 /// of 1..=10 tiles across, so the grid lands on a predictable width per row.
 fn zoom_slider(s: &State, grid_w: f32) -> El {
@@ -545,6 +602,7 @@ fn top_bar(s: &State, grid_w: f32) -> El {
                 .color(theme::muted()),
         )
         .child(el().grow(1.0))
+        .child(folders_toggle(s.show_folders))
         .child(sort_button(
             "sort-date",
             Sort::DateDesc,
@@ -611,6 +669,93 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("fondly-grid-{name}-{}", std::process::id()))
+    }
+
+    /// A folder tile: `Kind::Folder`, size 0, as the listing makes it.
+    fn make_folder_entry(dir: &Path, index: usize, name: &str) -> Entry {
+        Entry {
+            path: Arc::from(dir.join(name)),
+            name: Arc::from(name),
+            kind: Kind::Folder,
+            mtime: index as i64,
+            taken: index as i64,
+            size: 0,
+        }
+    }
+
+    /// Whether any mounted element carries the folder badge.
+    fn badge_mounted(rt: &Runtime<State>) -> bool {
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("folder-badge"))
+    }
+
+    #[test]
+    fn folder_tile_wears_a_badge_when_its_mosaic_is_ready() {
+        let dir = temp_dir("folder-badge");
+        let mut s = State::new(dir.clone());
+        s.entries = vec![make_folder_entry(&dir, 0, "album")];
+        s.slots.insert(
+            (s.entries[0].path.clone(), want_for(s.cell, 1.0)),
+            Slot::Ready(rune::Pixels::from_rgba(64, 64, vec![0; 16_384])),
+        );
+        let mut rt = Runtime::new(s, view, (1_000.0, 700.0), Env::new(true, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(badge_mounted(&rt), "the folder tile has no folder-badge");
+    }
+
+    #[test]
+    fn folder_tile_without_a_mosaic_has_no_badge() {
+        let dir = temp_dir("folder-no-badge");
+        let mut s = State::new(dir.clone());
+        s.entries = vec![make_folder_entry(&dir, 0, "album")];
+        let mut rt = Runtime::new(s, view, (1_000.0, 700.0), Env::new(true, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!badge_mounted(&rt), "a plain folder tile wore a badge");
+    }
+
+    #[test]
+    fn folder_tile_with_no_photos_says_so_not_empty_file() {
+        let folder = make_folder_entry(&temp_dir("folder-no-photos"), 0, "album");
+        let want = Want::Thumb(Tier::Large);
+        let mut slots = HashMap::new();
+        assert_eq!(
+            tile_error(&slots, &folder, want),
+            None,
+            "a folder with no slot yet is still loading"
+        );
+        slots.insert(
+            (folder.path.clone(), want),
+            Slot::Failed(Arc::from("No photos")),
+        );
+        assert_eq!(tile_error(&slots, &folder, want), Some("No photos"));
+    }
+
+    #[test]
+    fn folder_tile_toggle_button_hides_folders() {
+        let dir = temp_dir("folder-toggle");
+        std::fs::create_dir_all(dir.join("album")).expect("create folder");
+        std::fs::write(dir.join("a.jpg"), [0u8; 3]).expect("write file");
+        let mut s = State::new(dir.clone());
+        let mut tx = Tx::default();
+        s.apply(Action::Go(dir.clone()), &mut tx);
+        assert!(s.show_folders);
+        assert_eq!(s.entries[0].kind, Kind::Folder);
+        let mut rt = Runtime::new(s, view, (1_000.0, 700.0), Env::new(true, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.click("toggle-folders");
+        assert!(
+            !rt.state.show_folders,
+            "the toggle did not hide folder tiles"
+        );
+        rt.click("toggle-folders");
+        assert!(rt.state.show_folders, "the toggle did not show them again");
     }
 
     #[test]

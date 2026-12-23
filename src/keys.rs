@@ -14,6 +14,10 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if ev.is_command('f') && ev.mods.shift {
+        s.apply(Action::ToggleFolders, tx);
+        return true;
+    }
     if ev.is_command('=') || ev.is_command('+') {
         s.apply(Action::ZoomIn, tx);
         return true;
@@ -400,6 +404,46 @@ mod tests {
         let (used, _) = press(&mut s, command('b'));
         assert!(used);
         assert!(s.sidebar);
+    }
+
+    #[test]
+    fn ctrl_shift_f_hides_folder_tiles() {
+        let tmp = TempDir::new("folders-chord");
+        tmp.dir("album");
+        tmp.file("a.jpg", 1_700_000_100);
+        let mut s = State::new(tmp.path().to_path_buf());
+        let mut tx = Tx::default();
+        s.apply(Action::Go(tmp.path().to_path_buf()), &mut tx);
+        assert!(s.show_folders);
+        assert_eq!(s.entries[0].kind, crate::types::Kind::Folder);
+        let ev = KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods::CMD | Mods::SHIFT,
+        };
+        let (used, _) = press(&mut s, ev);
+        assert!(used, "Ctrl+Shift+F was left to the app");
+        assert!(!s.show_folders);
+        assert!(
+            s.entries
+                .iter()
+                .all(|e| e.kind != crate::types::Kind::Folder),
+            "folder tiles stayed after the chord"
+        );
+    }
+
+    #[test]
+    fn ctrl_f_leaves_folder_tiles_alone() {
+        let tmp = TempDir::new("folders-ctrl-f");
+        tmp.dir("album");
+        tmp.file("a.jpg", 1_700_000_100);
+        let mut s = State::new(tmp.path().to_path_buf());
+        let mut tx = Tx::default();
+        s.apply(Action::Go(tmp.path().to_path_buf()), &mut tx);
+        assert!(s.show_folders);
+        let (used, _) = press(&mut s, command('f'));
+        assert!(!used, "Ctrl+F alone stays unused");
+        assert!(s.show_folders);
+        assert_eq!(s.entries[0].kind, crate::types::Kind::Folder);
     }
 
     #[test]
