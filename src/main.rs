@@ -635,6 +635,30 @@ fn scene_grid_folders_hidden(s: &mut State) {
         .retain(|(path, _), _| shown.iter().any(|entry| &entry.path == path));
 }
 
+/// The `grid` scene with three files marked, so a snapshot shows the mark rings.
+fn scene_grid_marks(s: &mut State) {
+    scene_grid(s);
+    let mut tx = Tx::default();
+    let files: Vec<usize> = s
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.kind != Kind::Folder)
+        .map(|(at, _)| at)
+        .take(3)
+        .collect();
+    for at in files {
+        s.apply(Action::ToggleMark(at), &mut tx);
+    }
+}
+
+/// The `grid` scene with the tile menu open on the third entry.
+fn scene_context_menu(s: &mut State) {
+    scene_grid(s);
+    let mut tx = Tx::default();
+    s.apply(Action::OpenMenu(2, [300.0, 240.0]), &mut tx);
+}
+
 type Scene = (&'static str, fn(&mut State));
 
 static SCENES: &[Scene] = &[
@@ -646,6 +670,8 @@ static SCENES: &[Scene] = &[
     ("empty", scene_empty),
     ("grid-folders", scene_grid_folders),
     ("grid-folders-hidden", scene_grid_folders_hidden),
+    ("grid-marks", scene_grid_marks),
+    ("context-menu", scene_context_menu),
 ];
 
 fn scenes() -> &'static [Scene] {
@@ -951,7 +977,8 @@ mod tests {
     }
 
     #[test]
-    fn scenes_are_the_names_the_plan_lists() {
+    fn explorer_scene_list_is_complete() {
+        // The ten scenes the explorer plan lists, with its two new ones last.
         let names: Vec<&str> = scenes().iter().map(|(name, _)| *name).collect();
         assert_eq!(
             names,
@@ -963,9 +990,27 @@ mod tests {
                 "confirm-delete",
                 "empty",
                 "grid-folders",
-                "grid-folders-hidden"
+                "grid-folders-hidden",
+                "grid-marks",
+                "context-menu"
             ]
         );
+    }
+
+    #[test]
+    fn explorer_scene_marks_three_fixtures() {
+        let mut state = State::new(std::env::temp_dir());
+        scene_grid_marks(&mut state);
+        assert_eq!(state.marked.len(), 3, "three files are marked");
+        for path in &state.marked {
+            assert!(path.starts_with(fixtures()), "{path:?} is not a fixture");
+            let entry = state
+                .entries
+                .iter()
+                .find(|entry| &entry.path == path)
+                .expect("a marked file is listed");
+            assert_ne!(entry.kind, Kind::Folder, "{} is a folder", entry.name);
+        }
     }
 
     #[test]

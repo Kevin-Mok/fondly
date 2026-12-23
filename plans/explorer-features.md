@@ -887,7 +887,9 @@ Tick a card only after its done-check passed, its diff was read and the branch w
 - [x] multi-select `3d770e0`, `11 passed`, full suite 226 + 39
 - [x] context-menu `a6d7590`, `7 passed`, full suite 233 + 39
 - [x] status-bar `1ba49b1`, `5 passed`, full suite 238 + 39
-- [ ] explorer-docs
+- [x] explorer-docs, `2 passed` on `src/main.rs`, full suite 238 + 40. Scenes `grid-marks`
+  and `context-menu` render offscreen; their commit hash is recorded by the orchestrator's
+  tick
 
 ## Verification
 

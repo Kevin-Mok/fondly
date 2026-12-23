@@ -14,6 +14,27 @@ scope and performance targets. The targets have not been measured on the finishe
   image or video, never a generic file icon. The tile size can grow until one
   photo fills the grid. Filenames are middle-truncated and hidden on very small
   tiles.
+- **Folder tiles.** Subfolders lead the grid in name order, each a square tile
+  filled edge to edge with a mosaic of up to five photos from the folder, or
+  from its first subfolder when it has none of its own. A small folder badge
+  marks a ready mosaic, and a folder with nothing to show reads "No photos".
+  Enter or double-click opens one. The **Folders** toggle, or `Ctrl+Shift+F`,
+  hides and shows them; the choice lasts until you close Fondly.
+- **Back and Forward.** The top bar walks the folders you have visited, as
+  `Alt+Left` and `Alt+Right` do. The buttons are muted when there is nowhere to
+  go.
+- **Sorts and type-ahead.** Date, Name, Type and Size sort the grid in both
+  directions; clicking the active sort again flips it, and an arrow shows which
+  way it sorts. Typing letters selects the first name that starts with them.
+- **Marks and multi-delete.** `Ctrl`+click or `Shift`+click marks files (a
+  `Shift`+click marks a range) and `Ctrl+A` marks every file. A marked file
+  wears a faint accent ring. `Delete` asks once, then moves every marked file to
+  Trash together.
+- **Tile menu.** A right-click opens a small menu for that tile with **Open**,
+  and **Move to Trash** for files. `Esc` or a click elsewhere closes it.
+- **Status bar.** Under the grid it counts the folders and files and adds their
+  size, such as "92 folders · 134 files · 1.2 GB", and shows how many files are
+  selected and how large they are.
 - **Sidebar.** Subfolders of the current folder, then bookmarks from the GTK
   bookmarks file. It can be hidden.
 - **Video tiles.** A video shows a frame from its halfway point and a play
@@ -29,7 +50,8 @@ scope and performance targets. The targets have not been measured on the finishe
   Photos are not held up by slow video thumbnail work.
 - **Careful with your files.** Fondly never writes inside a photo folder. The
   only allowed change is moving a file to Trash after you confirm in the app.
-  Rotation changes the view only; it does not save a rotated file.
+  Rotation changes the view only; it does not save a rotated file. Fondly never
+  moves a folder to Trash.
 
 ## Usage
 
@@ -47,13 +69,20 @@ A bad path prints an error and exits with status 2.
 |---|---|---|
 | `Ctrl` `+` / `-` / `0`, `Ctrl`+wheel | Thumbnail size up, down, reset | Zoom in, out, fit |
 | Arrows, `Home`, `End` | Move selection | Previous, next, first, last |
-| `Enter`, double-click | Open image; video opens the default player | — |
+| `Alt+Left`, `Alt+Right` | Back, Forward | — |
+| `Enter`, double-click | Open a folder, or an image; a video opens the default player | — |
 | Wheel, drag | Scroll | Zoom at pointer, pan |
-| `Esc` | — | Back to the grid, scrolled to the current image |
+| `Esc` | Close the tile menu | Back to the grid, scrolled to the current image |
 | `Backspace` | Parent folder | Back to the grid |
+| `F5` | List the folder again | — |
+| `Ctrl+Shift+F` | Show or hide folder tiles | — |
+| Letters | Select the first name that starts with them | — |
+| `Ctrl+A` | Mark every file | — |
+| `Ctrl`+click, `Shift`+click | Mark or unmark one file, mark a range | — |
+| Right-click | Open the menu for that tile | — |
 | `1`, `R`, `Shift+R` | — | 100%, rotate right, rotate left |
 | `F11` | Full screen | Full screen |
-| `Delete` | Confirm, then Trash | Confirm, then Trash |
+| `Delete` | Confirm, then Trash the marked files | Confirm, then Trash |
 | `Ctrl+B` | Show or hide the sidebar | — |
 
 ## Build
@@ -126,7 +155,8 @@ previews.
 - Opening a bookmark on a disconnected automounted drive can freeze the window
   until the mount times out.
 - Videos open in an external player instead of playing in the app.
-- The grid shows the current folder only, not a recursive view.
+- Folder tiles lead the grid, but the view is still not recursive: only the
+  current folder and a tile per subfolder are listed.
 - Rotation is a view operation; files are never rewritten.
 - Version 1 does not include editing, tags, search, albums, a filmstrip, copy,
   move or rename, or themes.
