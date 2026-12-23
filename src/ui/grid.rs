@@ -4,7 +4,9 @@
 //! scrolling virtual grid. The grid mounts only the tiles near the viewport, keeps `State::visible`
 //! at the entries it shows, and zooms with `Ctrl` + wheel, the slider or the top-bar buttons.
 use crate::state::State;
-use crate::types::{Action, Entry, Kind, Slot, SlotKey, Sort, Want};
+use crate::types::{
+    Action, Entry, Kind, Slot, SlotKey, Sort, SortKey, Want, default_for, descending, flipped,
+};
 use crate::ui::{sidebar, theme};
 use crate::zoom::want_for;
 use rune::tok::type_;
@@ -85,10 +87,12 @@ fn count_label(count: usize) -> String {
 }
 
 /// The caption on the sort buttons.
-fn sort_label(sort: Sort) -> &'static str {
-    match sort {
-        Sort::DateDesc => "Date",
-        Sort::NameAsc => "Name",
+fn sort_label(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Date => "Date",
+        SortKey::Name => "Name",
+        SortKey::Type => "Type",
+        SortKey::Size => "Size",
     }
 }
 
@@ -455,12 +459,24 @@ fn zoom_button(key: &'static str, caption: &'static str, label: &'static str, up
         .child(text(caption).font(type_::LABEL).color(theme::text()))
 }
 
-/// A sort choice; the active one is drawn in the accent colour.
-fn sort_button(key: &'static str, sort: Sort, active: bool) -> El {
+/// A sort choice. `sort` is what a press applies, and `current` is the grid's sort now, so the
+/// active button can flip it. The active one is drawn in the accent colour with its direction.
+fn sort_button(key: &'static str, sort: Sort, current: Sort) -> El {
+    let this = crate::types::key(sort);
+    let active = crate::types::key(current) == this;
+    let caption = if active {
+        format!(
+            "{}{}",
+            sort_label(this),
+            if descending(current) { "▾" } else { "▴" }
+        )
+    } else {
+        sort_label(this).to_string()
+    };
     row()
         .key(key)
         .role("button")
-        .label(format!("Sort by {}", sort_label(sort).to_lowercase()))
+        .label(format!("Sort by {}", sort_label(this).to_lowercase()))
         .focusable(true)
         .focus_ring(2.0, 1.0, theme::accent())
         .h_full()
@@ -469,8 +485,15 @@ fn sort_button(key: &'static str, sort: Sort, active: bool) -> El {
         .radius(theme::RADIUS)
         .press_scale(0.96)
         .hover_fill(theme::raised())
-        .on_press(move |s: &mut State, tx: &mut Tx| s.apply(Action::SetSort(sort), tx))
-        .child(text(sort_label(sort)).font(type_::LABEL).color(if active {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let next = if active {
+                flipped(s.sort)
+            } else {
+                sort
+            };
+            s.apply(Action::SetSort(next), tx);
+        })
+        .child(text(caption).font(type_::LABEL).color(if active {
             theme::accent()
         } else {
             theme::muted()
@@ -640,16 +663,10 @@ fn top_bar(s: &State, grid_w: f32) -> El {
         )
         .child(el().grow(1.0))
         .child(folders_toggle(s.show_folders))
-        .child(sort_button(
-            "sort-date",
-            Sort::DateDesc,
-            s.sort == Sort::DateDesc,
-        ))
-        .child(sort_button(
-            "sort-name",
-            Sort::NameAsc,
-            s.sort == Sort::NameAsc,
-        ))
+        .child(sort_button("sort-date", default_for(SortKey::Date), s.sort))
+        .child(sort_button("sort-name", default_for(SortKey::Name), s.sort))
+        .child(sort_button("sort-type", default_for(SortKey::Type), s.sort))
+        .child(sort_button("sort-size", default_for(SortKey::Size), s.sort))
         .child(zoom_button("zoom-out", "−", "Zoom out", false))
         .child(zoom_slider(s, grid_w))
         .child(zoom_button("zoom-in", "+", "Zoom in", true))
@@ -933,8 +950,39 @@ mod tests {
         assert_eq!(count_label(0), "0 items");
         assert_eq!(count_label(1), "1 item");
         assert_eq!(count_label(2), "2 items");
-        assert_eq!(sort_label(crate::types::Sort::DateDesc), "Date");
-        assert_eq!(sort_label(crate::types::Sort::NameAsc), "Name");
+        assert_eq!(sort_label(SortKey::Date), "Date");
+        assert_eq!(sort_label(SortKey::Name), "Name");
+        assert_eq!(sort_label(SortKey::Type), "Type");
+        assert_eq!(sort_label(SortKey::Size), "Size");
+    }
+
+    #[test]
+    fn sort_by_clicking_the_active_sort_flips_it() {
+        use crate::types::{default_for, SortKey};
+
+        let dir = temp_dir("sort-flip");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(dir.join("a.jpg"), [0u8; 3]).expect("write a");
+        std::fs::write(dir.join("b.jpg"), [0u8; 6]).expect("write b");
+        let mut s = State::new(dir.clone());
+        s.sort = default_for(SortKey::Date);
+        let mut rt = Runtime::new(s, view, (1_000.0, 700.0), Env::new(true, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.sort, Sort::DateDesc);
+
+        rt.click("sort-date");
+        assert_eq!(
+            rt.state.sort,
+            Sort::DateAsc,
+            "clicking the active Date sort did not flip it"
+        );
+        rt.click("sort-date");
+        assert_eq!(rt.state.sort, Sort::DateDesc, "a second click did not flip back");
+
+        rt.click("sort-name");
+        assert_eq!(rt.state.sort, Sort::NameAsc, "an inactive sort applies its default");
     }
 
     #[test]

@@ -1459,6 +1459,45 @@ mod tests {
     }
 
     #[test]
+    fn sort_by_keeps_the_selected_file_by_path() {
+        use crate::types::{default_for, SortKey};
+
+        let tmp = TempDir::new("sort-by-selected");
+        let a = tmp.path().join("a.jpg");
+        fs::write(&a, vec![0u8; 30]).expect("write a");
+        set_mtime(&a, 1_700_000_100);
+        let b = tmp.path().join("b.mp4");
+        fs::write(&b, vec![0u8; 10]).expect("write b");
+        set_mtime(&b, 1_700_000_300);
+        let c = tmp.path().join("c.png");
+        fs::write(&c, vec![0u8; 20]).expect("write c");
+        set_mtime(&c, 1_700_000_200);
+
+        let mut s = State::new(tmp.path().to_path_buf());
+        s.sort = Sort::NameAsc;
+        load(&mut s, tmp.path());
+        assert_eq!(names(&s), ["a.jpg", "b.mp4", "c.png"]);
+        s.selected = 1;
+        let selected = s.entries[1].path.clone();
+
+        let mut moved = false;
+        for k in [SortKey::Date, SortKey::Name, SortKey::Size, SortKey::Type] {
+            let sort = default_for(k);
+            let mut tx = Tx::default();
+            s.apply(Action::SetSort(sort), &mut tx);
+            assert_eq!(s.sort, sort, "{k:?} sort not applied");
+            assert_eq!(s.entries.len(), 3, "{k:?} sort changed the listing");
+            assert_eq!(
+                s.entries[s.selected].path, selected,
+                "{k:?} sort lost the selected file"
+            );
+            assert_eq!(&*s.entries[s.selected].name, "b.mp4");
+            moved |= s.selected != 1;
+        }
+        assert!(moved, "no sort moved the selected file, so the test proves nothing");
+    }
+
+    #[test]
     fn ask_delete_needs_a_selected_file() {
         let tmp = TempDir::new("ask-empty");
         let mut s = State::new(tmp.path().to_path_buf());

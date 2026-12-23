@@ -75,10 +75,47 @@ pub fn list_full(dir: &Path, sort: Sort) -> io::Result<(Vec<Entry>, Vec<Entry>)>
         Sort::NameAsc => {
             entries.sort_by(|a, b| natural_cmp(&a.name, &b.name).then_with(|| a.path.cmp(&b.path)))
         }
-        // DateDesc: newest taken first, then by name.
+        Sort::NameDesc => {
+            entries.sort_by(|a, b| natural_cmp(&b.name, &a.name).then_with(|| a.path.cmp(&b.path)))
+        }
+        // DateDesc: newest taken first, then by name. DateAsc is the other way.
         Sort::DateDesc => entries.sort_by(|a, b| {
             b.taken
                 .cmp(&a.taken)
+                .then_with(|| natural_cmp(&a.name, &b.name))
+                .then_with(|| a.path.cmp(&b.path))
+        }),
+        Sort::DateAsc => entries.sort_by(|a, b| {
+            a.taken
+                .cmp(&b.taken)
+                .then_with(|| natural_cmp(&a.name, &b.name))
+                .then_with(|| a.path.cmp(&b.path))
+        }),
+        Sort::SizeDesc => entries.sort_by(|a, b| {
+            b.size
+                .cmp(&a.size)
+                .then_with(|| natural_cmp(&a.name, &b.name))
+                .then_with(|| a.path.cmp(&b.path))
+        }),
+        Sort::SizeAsc => entries.sort_by(|a, b| {
+            a.size
+                .cmp(&b.size)
+                .then_with(|| natural_cmp(&a.name, &b.name))
+                .then_with(|| a.path.cmp(&b.path))
+        }),
+        // TypeAsc: images before videos, then the lowercase extension, then the name.
+        Sort::TypeAsc => entries.sort_by(|a, b| {
+            kind_rank(a.kind)
+                .cmp(&kind_rank(b.kind))
+                .then_with(|| ext_of(&a.name).cmp(&ext_of(&b.name)))
+                .then_with(|| natural_cmp(&a.name, &b.name))
+                .then_with(|| a.path.cmp(&b.path))
+        }),
+        // TypeDesc reverses kind and extension, and keeps the name ascending.
+        Sort::TypeDesc => entries.sort_by(|a, b| {
+            kind_rank(b.kind)
+                .cmp(&kind_rank(a.kind))
+                .then_with(|| ext_of(&b.name).cmp(&ext_of(&a.name)))
                 .then_with(|| natural_cmp(&a.name, &b.name))
                 .then_with(|| a.path.cmp(&b.path))
         }),
@@ -162,6 +199,22 @@ fn kind_of(name: &str) -> Option<Kind> {
     } else {
         None
     }
+}
+
+/// Images before videos, so a Type sort starts with the photos. Folders never reach it.
+fn kind_rank(kind: Kind) -> u8 {
+    match kind {
+        Kind::Image => 0,
+        Kind::Video => 1,
+        Kind::Folder => 2,
+    }
+}
+
+/// The lowercase extension a Type sort compares, without the dot.
+fn ext_of(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default()
 }
 
 fn percent_decode(bytes: &[u8]) -> Vec<u8> {
@@ -618,5 +671,48 @@ mod tests {
         assert_eq!(parsed[0].1, gone);
         assert!(missing_bookmark(&gone), "the check is what drops it");
         assert!(!missing_bookmark(tmp.path()));
+    }
+
+    #[test]
+    fn sort_by_size_largest_first_and_smallest_last() {
+        let tmp = TempDir::new("sort-size");
+        tmp.file("a.jpg", 30);
+        tmp.file("b.jpg", 10);
+        tmp.file("c.jpg", 20);
+        tmp.file("d.jpg", 20);
+
+        let (_, desc) = list(tmp.path(), Sort::SizeDesc).expect("size desc");
+        assert_eq!(names(&desc), ["a.jpg", "c.jpg", "d.jpg", "b.jpg"]);
+
+        let (_, asc) = list(tmp.path(), Sort::SizeAsc).expect("size asc");
+        assert_eq!(names(&asc), ["b.jpg", "c.jpg", "d.jpg", "a.jpg"]);
+    }
+
+    #[test]
+    fn sort_by_type_images_before_videos_then_extension() {
+        let tmp = TempDir::new("sort-type");
+        tmp.file("b.mp4", 1);
+        tmp.file("z.jpg", 1);
+        tmp.file("y.png", 1);
+        tmp.file("a.PNG", 1);
+
+        let (_, asc) = list(tmp.path(), Sort::TypeAsc).expect("type asc");
+        assert_eq!(names(&asc), ["z.jpg", "a.PNG", "y.png", "b.mp4"]);
+
+        // Kind and extension reverse; the name stays ascending.
+        let (_, desc) = list(tmp.path(), Sort::TypeDesc).expect("type desc");
+        assert_eq!(names(&desc), ["b.mp4", "a.PNG", "y.png", "z.jpg"]);
+    }
+
+    #[test]
+    fn sort_by_name_backwards() {
+        let tmp = TempDir::new("sort-name");
+        for name in ["10.jpg", "2.jpg", "1.jpg"] {
+            tmp.file(name, 1);
+        }
+        let (_, asc) = list(tmp.path(), Sort::NameAsc).expect("name asc");
+        assert_eq!(names(&asc), ["1.jpg", "2.jpg", "10.jpg"]);
+        let (_, desc) = list(tmp.path(), Sort::NameDesc).expect("name desc");
+        assert_eq!(names(&desc), ["10.jpg", "2.jpg", "1.jpg"], "natural order, reversed");
     }
 }
