@@ -1523,6 +1523,23 @@ mod tests {
     }
 
     #[test]
+    fn the_queue_drops_other_files() {
+        let mut q = Queues::default();
+        let photo = job("/t/a.jpg", Kind::Image, Want::Thumb(Tier::Large));
+        let other = job("/t/b.zip", Kind::Other, Want::Thumb(Tier::Large));
+        q.replace(vec![photo, other]);
+        assert_eq!(q.pending(), 1, "only the photo is queued");
+        assert!(
+            !q.photos
+                .iter()
+                .chain(q.videos.iter())
+                .chain(q.folders.iter())
+                .any(|job| job.kind == Kind::Other),
+            "an Other file has no preview work"
+        );
+    }
+
+    #[test]
     fn on_screen_slots_survive() {
         let entries: Vec<Entry> = (0..12).map(|i| entry(&format!("/t/{i}.jpg"))).collect();
         let sized: Vec<(SlotKey, u64)> = entries
