@@ -189,7 +189,7 @@ fn on_grid_wheel(s: &mut State, event: rune::WheelEvent, tx: &mut Tx) -> bool {
 
 /// The action a press on tile `i` means: extend from the anchor with Shift, toggle the mark
 /// with Ctrl or ⌘, and otherwise select.
-fn press_action(mods: rune::Mods, i: usize) -> Action {
+pub(crate) fn press_action(mods: rune::Mods, i: usize) -> Action {
     if mods.shift {
         Action::MarkTo(i)
     } else if mods.ctrl || mods.cmd {
@@ -238,7 +238,7 @@ fn grid_tile(s: &State, i: usize) -> El {
     }
 
     if let Some(check) = select::checkbox(s, i) {
-        children.push(el().absolute(6.0, 6.0).child(check));
+        children.push(el().key("check-slot").absolute(6.0, 6.0).child(check));
     }
 
     tile_events(

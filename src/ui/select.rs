@@ -2,7 +2,7 @@
 use crate::marquee::{self, Geo};
 use crate::state::State;
 use crate::types::{Action, Kind};
-use crate::ui::theme;
+use crate::ui::{grid, theme};
 use rune::tok::type_;
 use rune::{Drag, El, Phase, Tx, col, el, text};
 
@@ -21,7 +21,7 @@ fn on_drag(s: &mut State, d: &mut Drag, tx: &mut Tx, geo: Geo) {
         Phase::Down => {}
         Phase::Move => {
             if s.marquee.is_none() {
-                if d.dx.hypot(d.dy) < START_TRAVEL {
+                if !s.multi() || d.dx.hypot(d.dy) < START_TRAVEL {
                     return;
                 }
                 let add = d.press_mods.ctrl || d.press_mods.cmd;
@@ -32,21 +32,29 @@ fn on_drag(s: &mut State, d: &mut Drag, tx: &mut Tx, geo: Geo) {
         Phase::Up => {
             if s.marquee.is_some() {
                 marquee::drag_end(s, d.escaped());
-            } else if d.dx.hypot(d.dy) < START_TRAVEL {
-                match marquee::index_at(start, geo, s.entries.len()) {
-                    Some(i) if geo.rows => {
-                        let action = if d.clicks >= 2 {
-                            Action::Open
-                        } else {
-                            Action::Select(i)
-                        };
-                        s.apply(action, tx);
+            } else if d.dx.hypot(d.dy) < START_TRAVEL && !d.cancelled() {
+                match row_at(s, start, geo) {
+                    Some(i) => {
+                        s.apply(grid::press_action(d.press_mods, i), tx);
+                        if d.clicks >= 2 {
+                            s.apply(Action::Open, tx);
+                        }
                     }
-                    _ => s.apply(Action::ClearMarks, tx),
+                    None => s.apply(Action::ClearMarks, tx),
                 }
             }
         }
     }
+}
+
+/// The list row under `at`, for a press beside its Name cell. Tiles take their own presses.
+fn row_at(s: &State, at: [f32; 2], geo: Geo) -> Option<usize> {
+    if !geo.rows {
+        return None;
+    }
+    marquee::hits(at, at, geo.cols, geo.size, geo.gap, s.entries.len())
+        .first()
+        .copied()
 }
 
 /// Puts `content` (the virtual grid or list) on the surface a drag box starts from. It pads the
@@ -55,14 +63,18 @@ pub fn wrap(s: &State, content: El, geo: Geo) -> El {
     let mut surface = col()
         .key("select-surface")
         .w_full()
-        .min_h(s.win[1].max(0.0))
+        .min_h_frac(1.0)
         .px(MARGIN)
-        .py(theme::GAP);
-    if s.multi() {
-        surface = surface
-            .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| on_drag(s, d, tx, geo));
-    }
-    surface = surface.child(content);
+        .py(theme::GAP)
+        .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| on_drag(s, d, tx, geo))
+        .on_secondary_press_local(move |s: &mut State, press, tx: &mut Tx| {
+            let at = [press.x - MARGIN, press.y - theme::GAP];
+            if let Some(i) = row_at(s, at, geo) {
+                let at = press.window();
+                s.apply(Action::OpenMenu(i, [at.x, at.y]), tx);
+            }
+        })
+        .child(content);
     if s.multi()
         && let Some(box_) = &s.marquee
     {
@@ -299,5 +311,120 @@ mod tests {
         rt.click(&key);
         rt.click(&key);
         assert_eq!(rt.state.screen, Screen::Viewer, "a double-click no longer opens");
+    }
+
+    fn list_files(tag: &str, count: usize) -> State {
+        let mut s = files(tag, count);
+        s.layout = crate::listing::Layout::List;
+        s
+    }
+
+    /// A point on row `i`, right of its Name cell.
+    fn beside(rt: &Runtime<State>, i: usize) -> (f32, f32) {
+        let key = key(&rt.state, i);
+        let [x, y, w, h] = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&key) && e.role == "button")
+            .expect("a Name cell")
+            .rect;
+        (x + w + 30.0, y + h / 2.0)
+    }
+
+    fn press_at(rt: &mut Runtime<State>, (x, y): (f32, f32)) {
+        rt.pointer_down(x, y);
+        rt.frame(DT);
+        rt.pointer_up(x, y);
+        rt.frame(DT);
+    }
+
+    #[test]
+    fn a_short_folder_does_not_scroll() {
+        for s in [files("short", 4), list_files("short-list", 4)] {
+            let rt = runtime(s);
+            let scroll = if rt.presented("list-scroll").is_some() { "list-scroll" } else { "grid-scroll" };
+            let (view, _) = rt.presented(scroll).expect("the scroll view");
+            let (surface, _) = rt.presented("select-surface").expect("the surface");
+            assert!(
+                (surface[3] - view[3]).abs() < 1.0,
+                "{scroll}: the surface is {} high in a view of {}",
+                surface[3],
+                view[3]
+            );
+        }
+    }
+
+    #[test]
+    fn a_single_file_picker_selects_beside_the_name() {
+        let mut s = list_files("single", 3);
+        let dir = s.dir.clone();
+        let args = ["open", "--out"].map(std::ffi::OsString::from);
+        let args = [args.to_vec(), vec![dir.join("answer").into_os_string()]].concat();
+        s.pick = Some(crate::pick::parse(&args).unwrap());
+        let mut rt = runtime(s);
+        let at = beside(&rt, 1);
+        press_at(&mut rt, at);
+        assert_eq!(rt.state.selected, 1);
+        rt.pointer_down(at.0, at.1);
+        rt.frame(DT);
+        rt.pointer_move(at.0 + 20.0, at.1 + 60.0);
+        rt.frame(DT);
+        assert!(rt.state.marquee.is_none(), "one file only, so no box");
+    }
+
+    #[test]
+    fn a_click_below_the_last_row_clears_the_marks() {
+        let mut s = list_files("below-list", 3);
+        s.marked = vec![s.entries[0].path.clone()];
+        let mut rt = runtime(s);
+        let (x, y) = beside(&rt, 2);
+        press_at(&mut rt, (x, y + 100.0));
+        assert!(rt.state.marked.is_empty());
+        assert_eq!(rt.state.selected, 0, "no row was there");
+    }
+
+    #[test]
+    fn escape_during_a_drag_restores_the_marks() {
+        for picking in [false, true] {
+            let mut s = list_files(&format!("escape-{picking}"), 4);
+            s.marked = vec![s.entries[3].path.clone()];
+            if picking {
+                let args = ["open", "--multiple", "--out", "/tmp/unused"];
+                let args = args.map(std::ffi::OsString::from);
+                s.pick = Some(crate::pick::parse(&args).unwrap());
+            }
+            let mut rt = Runtime::new(s, view, (1_000.0, 700.0), Env::new(true, 1.0));
+            for _ in 0..6 {
+                rt.frame(DT);
+            }
+            let (x, y) = beside(&rt, 0);
+            rt.pointer_down(x, y);
+            rt.frame(DT);
+            rt.pointer_move(x + 10.0, y + 48.0);
+            rt.frame(DT);
+            assert_eq!(marked_names(&rt.state), ["f0.jpg", "f1.jpg"]);
+            let escape = rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: rune::Mods::NONE,
+            };
+            // The app's own keys come first, and must leave this one to the drag.
+            let used = crate::keys::on_key(&mut rt.state, &escape, &mut Tx::default());
+            assert!(!used, "picking: {picking}");
+            rt.key(escape);
+            rt.frame(DT);
+            assert!(rt.state.marquee.is_none());
+            assert_eq!(marked_names(&rt.state), ["f3.jpg"], "picking: {picking}");
+        }
+    }
+
+    #[test]
+    fn ctrl_click_beside_the_name_marks_the_row() {
+        let mut rt = runtime(list_files("ctrl-row", 4));
+        let at = beside(&rt, 0);
+        press_at(&mut rt, at);
+        rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::CTRL));
+        let at = beside(&rt, 2);
+        press_at(&mut rt, at);
+        assert_eq!(marked_names(&rt.state), ["f0.jpg", "f2.jpg"]);
     }
 }

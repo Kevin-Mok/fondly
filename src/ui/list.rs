@@ -433,12 +433,9 @@ fn list_row(s: &State, i: usize, width: f32, height: f32) -> El {
         }
     }
 
-    // A right-click anywhere on the row opens its menu, including right of the Name cell.
-    outer.on_secondary_press(
-        move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| {
-            s.apply(Action::OpenMenu(i, [press.x, press.y]), tx)
-        },
-    )
+    // Presses beside the Name cell belong to the surface `select::wrap` makes: a handler here
+    // would keep a drag box from starting.
+    outer
 }
 
 /// The scrolling virtual list, one row per entry.
@@ -835,7 +832,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs multi-select"]
     fn drag_right_of_the_name_marks_rows() {
         let dir = temp_dir("drag-rows");
         let mut s = State::new(dir.clone());
@@ -850,7 +846,7 @@ mod tests {
         let info = rt
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some(&key))
+            .find(|e| e.key.as_deref() == Some(&key) && e.role == "button")
             .expect("the first row is mounted");
         let x = info.rect[0] + info.rect[2] + 20.0;
         let y = info.rect[1] + info.rect[3] * 0.5;
