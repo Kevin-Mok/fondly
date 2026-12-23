@@ -90,13 +90,28 @@ def filter_argument(label, rules):
     return "{}\t{}".format(str(label), ";".join(globs))
 
 
-def build_picker_arguments(method, options):
+def filter_parts(entry):
+    label, rules = entry
+    return str(label), [(int(kind), str(pattern)) for kind, pattern in rules]
+
+
+def offered_filters(options):
+    """The app's filters. An app may send only `current_filter`, as the one filter."""
+    filters = list(options.get("filters") or [])
+    current = options.get("current_filter")
+    return filters or ([current] if current is not None else [])
+
+
+def build_picker_arguments(method, options, title=""):
     """The `fondly --pick` arguments for one portal method call."""
     if method == "SaveFiles" or options.get("directory"):
         mode = "dir"
     else:
         mode = METHOD_MODES[method]
     arguments = ["--pick", mode]
+
+    if title:
+        arguments += ["--title", str(title)]
 
     accept_label = options.get("accept_label")
     if accept_label:
@@ -124,13 +139,18 @@ def build_picker_arguments(method, options):
     if name:
         arguments += ["--name", str(name)]
 
-    for entry in options.get("filters") or []:
+    filters = offered_filters(options)
+    for entry in filters:
         label, rules = entry
         arguments += ["--filter", filter_argument(label, rules)]
 
     current_filter = options.get("current_filter")
     if current_filter is not None:
-        arguments += ["--filter-index", str(int(current_filter))]
+        wanted = filter_parts(current_filter)
+        for index, entry in enumerate(filters):
+            if filter_parts(entry) == wanted:
+                arguments += ["--filter-index", str(index)]
+                break
 
     return arguments
 
@@ -220,7 +240,7 @@ class PickTask:
 
     def _run(self):
         binary = self._chooser.picker()
-        arguments = build_picker_arguments(self._method, self._options)
+        arguments = build_picker_arguments(self._method, self._options, self._title)
         command = [str(binary), *arguments, "--out", self._result_path]
         if not os.access(str(binary), os.X_OK):
             self._fallback("{} is missing or not executable".format(binary))
@@ -296,8 +316,8 @@ class PickTask:
         self._respond(ACCEPTED, results)
 
     def _filter_result(self, index):
-        filters = self._options.get("filters")
-        if index is None or not filters or index < 0 or index >= len(filters):
+        filters = offered_filters(self._options)
+        if index is None or index < 0 or index >= len(filters):
             return None
         label, rules = filters[index]
         rule_values = dbus.Array(

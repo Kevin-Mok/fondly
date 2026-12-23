@@ -551,12 +551,15 @@ class FondlyPortalTest(unittest.TestCase):
                         ("Text", [(0, "*.txt")]),
                     ]
                 ),
-                current_filter=dbus.UInt32(1),
+                # Apps send the filter itself, not its position.
+                current_filter=filters([("Text", [(0, "*.txt")])])[0],
             ),
+            title="Save the notes",
         )
         self.assertEqual(int(response), 0, self.bridge_stderr())
         (arguments,) = self.stub_arguments()
         self.assertEqual(option_value(arguments, "--accept"), "Save")
+        self.assertEqual(option_value(arguments, "--title"), "Save the notes")
         self.assertEqual(
             option_values(arguments, "--filter"),
             ["Images\t*.png;*.jpg", "Text\t*.txt"],
