@@ -162,16 +162,25 @@ fn on_root_layout(s: &mut State, rect: [f32; 4], tx: &mut Tx) {
     }
 }
 
-/// The grid layout stores its width and column count, which row keys and `Action::Row` read.
+/// The grid layout stores its width and column count, which row keys and `Action::Row` read. A
+/// slider snap re-derives its cell here, so a scrollbar appearing or leaving cannot turn ten
+/// chosen columns into eleven.
 fn on_grid_layout(s: &mut State, rect: [f32; 4], _tx: &mut Tx) {
     let [_, _, w, _] = rect;
-    let cols = cols_for(w, s.cell);
     let mut changed = false;
     // A sub-point wobble must not start a rebuild loop with the scrollbar appearing.
     if w > 0.0 && (s.grid_w - w).abs() > 0.5 {
         s.grid_w = w;
         changed = true;
     }
+    if let Some(snap) = s.snap_cols {
+        let cell = cell_for_cols(w, snap);
+        if (cell - s.cell).abs() > 0.5 {
+            s.cell = cell;
+            changed = true;
+        }
+    }
+    let cols = cols_for(w, s.cell);
     if cols != s.cols {
         s.cols = cols;
         changed = true;
@@ -413,7 +422,10 @@ fn sort_button(key: &'static str, sort: Sort, active: bool) -> El {
 /// The zoom slider: a track with a thumb snapped to the column count. A drag picks the nearest
 /// of 1..=10 tiles across, so the grid lands on a predictable width per row.
 fn zoom_slider(s: &State, grid_w: f32) -> El {
-    let frac = slider_frac(grid_w, s.cell);
+    let frac = s
+        .snap_cols
+        .map(|cols| (cols - 1) as f32 / (SLIDER_MAX_COLS - 1) as f32)
+        .unwrap_or_else(|| slider_frac(grid_w, s.cell));
     col()
         .key("zoom-slider")
         .w(SLIDER_W)
@@ -429,8 +441,9 @@ fn zoom_slider(s: &State, grid_w: f32) -> El {
             let frac = (drag.x / drag.w).clamp(0.0, 1.0);
             let cols = 1 + (frac * (SLIDER_MAX_COLS - 1) as f32).round() as usize;
             let cell = cell_for_cols(s.grid_w, cols);
-            if (cell - s.cell).abs() > 0.5 {
+            if (cell - s.cell).abs() > 0.5 || s.snap_cols != Some(cols) {
                 s.cell = cell;
+                s.snap_cols = Some(cols);
                 s.request();
                 reveal(s, tx);
             }
@@ -798,6 +811,25 @@ mod tests {
         // A drag landing mid-track rounds to the nearest of the ten stops.
         drag_to(&mut rt, "zoom-slider", 0.55);
         assert_eq!(rt.state.cols, 6, "cell {}", rt.state.cell);
+    }
+
+    #[test]
+    fn a_slider_snap_keeps_its_columns_when_the_grid_width_changes() {
+        let mut rt = settle(20);
+        rt.update(|s, tx| {
+            s.cell = 200.0;
+            s.snap_cols = Some(SLIDER_MAX_COLS);
+            on_grid_layout(s, [0.0, 0.0, 1_100.0, 800.0], tx);
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.cols, SLIDER_MAX_COLS, "cell {}", rt.state.cell);
+        assert_eq!(cols_for(rt.state.grid_w, rt.state.cell), SLIDER_MAX_COLS);
+        // Another zoom control releases the snap.
+        rt.update(|s, tx| s.apply(Action::ZoomReset, tx));
+        assert_eq!(rt.state.snap_cols, None);
+        assert_eq!(rt.state.cell, 200.0);
     }
 
     /// Mounts `count` entries and lays out a stable first frame.

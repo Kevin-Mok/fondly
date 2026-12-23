@@ -43,6 +43,9 @@ pub struct State {
     pub screen: Screen,
     /// Grid cell side, in points.
     pub cell: f32,
+    /// A column count the zoom slider picked, kept across grid width changes until another
+    /// zoom control moves the cell size.
+    pub snap_cols: Option<usize>,
     /// Columns in the last grid layout. `Action::Row` moves by this many items.
     pub cols: usize,
     /// Grid width, in points.
@@ -78,6 +81,7 @@ impl State {
             selected: 0,
             screen: Screen::Grid,
             cell: DEFAULT_CELL,
+            snap_cols: None,
             cols: 1,
             grid_w: 0.0,
             visible: 0..0,
@@ -212,6 +216,7 @@ impl State {
                 match self.screen {
                     Screen::Grid => {
                         self.cell = DEFAULT_CELL;
+                        self.snap_cols = None;
                         self.keep_selection_in_view(tx);
                     }
                     Screen::Viewer => {
@@ -268,6 +273,7 @@ impl State {
             Screen::Grid => {
                 let max = self.grid_w.max(MIN_CELL);
                 self.cell = step(self.cell, up, max);
+                self.snap_cols = None;
                 self.keep_selection_in_view(tx);
             }
             Screen::Viewer => {
