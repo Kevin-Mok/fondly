@@ -48,14 +48,11 @@ pub fn hits(
     len: usize,
 ) -> Vec<usize> {
     let (w, h) = (size[0], size[1]);
-    if cols == 0 || len == 0 || !(w > 0.0) || !(h > 0.0) {
+    if cols == 0 || len == 0 || w <= 0.0 || h <= 0.0 {
         return Vec::new();
     }
     let pitch_x = w + gap;
     let pitch_y = h + gap;
-    if !(pitch_x > 0.0) || !(pitch_y > 0.0) {
-        return Vec::new();
-    }
     let x0 = from[0].min(to[0]);
     let x1 = from[0].max(to[0]);
     let y0 = from[1].min(to[1]);
@@ -83,14 +80,11 @@ pub fn hits(
 /// The entry nearest `at`, by arithmetic: the tile whose column and row contain it.
 pub(crate) fn index_at(at: [f32; 2], geo: Geo, len: usize) -> Option<usize> {
     let (w, h) = (geo.size[0], geo.size[1]);
-    if len == 0 || geo.cols == 0 || !(w > 0.0) || !(h > 0.0) {
+    if len == 0 || geo.cols == 0 || w <= 0.0 || h <= 0.0 {
         return None;
     }
     let pitch_x = w + geo.gap;
     let pitch_y = h + geo.gap;
-    if !(pitch_x > 0.0) || !(pitch_y > 0.0) {
-        return None;
-    }
     let col = ((at[0].max(0.0) / pitch_x).floor() as usize).min(geo.cols - 1);
     let row = (at[1].max(0.0) / pitch_y).floor() as usize;
     Some((row.saturating_mul(geo.cols) + col).min(len - 1))
@@ -98,6 +92,9 @@ pub(crate) fn index_at(at: [f32; 2], geo: Geo, len: usize) -> Option<usize> {
 
 /// Starts a box at `at`. `add` keeps the marks already there.
 pub fn drag_begin(s: &mut State, at: [f32; 2], add: bool, geo: Geo) {
+    s.menu = None;
+    s.col_menu = None;
+    s.picked = false;
     let before = s.marked.clone();
     let base = if add {
         s.marked.clone()
