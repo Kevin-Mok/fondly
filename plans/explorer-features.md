@@ -873,7 +873,9 @@ Tick a card only after its done-check passed, its diff was read and the branch w
   1/4 panes: the listed coordinates left a quarter of the tile uncovered)
 - [x] folder-kind `1203ee5`, `1 passed` on `src/lib.rs` and `1 passed` on
   `src/main.rs` (the card lists one test per file, so its "2 passed on lib.rs" was a slip)
-- [ ] folder-listing
+- [x] folder-listing `8081591` + `e8d09a2`, `11 passed`, full suite 181 + 36 passed (`e8d09a2`
+  adjusts one existing `src/keys.rs` test that a folder tile broke, outside the card's files,
+  as the rules for counting tests allow)
 - [ ] folder-loader
 - [ ] folder-grid
 - [ ] folder-scenes
