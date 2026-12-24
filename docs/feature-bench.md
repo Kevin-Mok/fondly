@@ -78,7 +78,7 @@ managers are packaged release builds. Its memory also holds the thumbnail cache.
 ## Read this honestly
 
 - The other rows are documentation, not observation. Treat them as a starting point.
-- Fondly is a photo browser first: no tabs, no drag and drop, no search, no rename, no
+- Fondly is a photo browser first: no tabs, no dropping files in, no search, no rename, no
   copy or move, and a folder is never trashed.
 - A terminal manager (`ranger`) is keyboard-only by design, so `no` there is not a defect.
 

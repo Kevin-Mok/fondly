@@ -12,7 +12,7 @@ use crate::marquee::Geo;
 use crate::naming::NewKind;
 use crate::ui::{list, pickbar, select, sidebar, statusbar, theme, tile};
 use rune::tok::type_;
-use rune::{Cx, Drag, El, ScrollSpec, Tx, VisibleRows, col, el, row, text};
+use rune::{Cx, Drag, DragItem, El, ScrollSpec, Tx, VisibleRows, col, el, row, text};
 use std::borrow::Cow;
 use std::path::PathBuf;
 
@@ -254,8 +254,25 @@ fn grid_tile(s: &State, i: usize) -> El {
     .children(children)
 }
 
+/// What dragging entry `i` to another app carries: every marked file when `i` is marked, else only
+/// `i`.
+fn drag_item(s: &State, i: usize) -> Option<DragItem> {
+    let path = &s.entries.get(i)?.path;
+    let paths = if s.marked.contains(path) {
+        s.marked.as_slice()
+    } else {
+        std::slice::from_ref(path)
+    };
+    Some(
+        paths
+            .iter()
+            .fold(DragItem::new(), |item, path| item.file(path.as_ref())),
+    )
+}
+
 /// What pressing entry `i` does, for tiles and list rows alike: select or mark, open on a second
-/// click, and the menu on a right-click. It is also the hover group its checkbox shows for.
+/// click, drag out to another app, and the menu on a right-click. It is also the hover group its
+/// checkbox shows for.
 pub(crate) fn tile_events(el: El, i: usize) -> El {
     el.hover_group()
         .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -265,6 +282,7 @@ pub(crate) fn tile_events(el: El, i: usize) -> El {
                 s.apply(Action::Open, tx);
             }
         })
+        .drag_out(move |s: &State| drag_item(s, i))
         .on_secondary_press(
             move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| {
                 s.apply(Action::OpenMenu(i, [press.x, press.y]), tx)

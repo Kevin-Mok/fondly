@@ -230,6 +230,36 @@ mod tests {
         rt.frame(DT);
     }
 
+    /// The file names a drag from entry `i` hands to another app.
+    fn dragged(rt: &mut Runtime<State>, i: usize) -> Vec<String> {
+        let (x, y) = rt.find(&key(&rt.state, i)).expect("tile");
+        rt.pointer_down(x, y);
+        rt.frame(DT);
+        rt.pointer_move(x + 40.0, y + 40.0);
+        // Before the next frame, which drops a drag the window did not take.
+        let start = rt.take_drag_out().expect("the drag carries nothing");
+        start
+            .item
+            .paths()
+            .iter()
+            .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn dragging_a_marked_file_carries_every_mark() {
+        let mut s = files("drag-out-marked", 4);
+        s.marked = vec![s.entries[0].path.clone(), s.entries[2].path.clone()];
+        assert_eq!(dragged(&mut runtime(s), 2), ["f0.jpg", "f2.jpg"]);
+    }
+
+    #[test]
+    fn dragging_an_unmarked_file_carries_only_it() {
+        let mut s = files("drag-out-unmarked", 4);
+        s.marked = vec![s.entries[0].path.clone(), s.entries[2].path.clone()];
+        assert_eq!(dragged(&mut runtime(s), 1), ["f1.jpg"]);
+    }
+
     #[test]
     fn a_drag_below_the_last_row_draws_a_box() {
         let mut rt = runtime(files("below-row", 4));

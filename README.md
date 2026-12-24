@@ -90,6 +90,9 @@ photos are included.
   previews for small icons.
 - **Select several files.** Drag a box from empty space, click the checkboxes, or `Ctrl`+click.
   Hold `Ctrl` while dragging to add to the files already marked.
+- **Drag files to another app.** Drag a tile, or the name in a list row, into a browser or file
+  manager. Dragging a marked file takes every marked file; an unmarked one goes alone. The files
+  are offered as a copy.
 - **Folder tiles.** Subfolders lead the grid in name order, each a square tile
   filled edge to edge with a mosaic of up to five photos from the folder, or
   from its first subfolder when it has none of its own. A small folder badge
