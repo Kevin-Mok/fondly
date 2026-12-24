@@ -37,25 +37,6 @@ These images come from the app's own headless snapshot scenes with a demo photo
 set from [Lorem Picsum](https://picsum.photos) (Unsplash licence). No personal
 photos are included.
 
-### As the file picker
-
-When an app such as Chrome asks for a file, Fondly opens in the same place
-and returns the choice to the app. Open takes one or more files; Save takes a
-name in the bottom bar.
-
-![Open picker: a folder in list view with thumbnails, filter and Open button at the bottom](docs/screenshots/pick-open.jpg)
-
-*Open. Pick one or several files; the bottom bar holds the file type filter,
-Cancel and the Open button.*
-
-![Save picker: the same list with a file name field in the bottom bar and a Save button](docs/screenshots/pick-save.jpg)
-
-*Save. The name field starts with the name the app suggests, with the stem
-selected, and Save writes the file in the folder shown.*
-
-These two are headless snapshots of the picker, not a capture of Chrome's own
-window.
-
 ## Tech Stack And Why Chosen
 
 - **Rust, edition 2024, with the toolchain pinned in `rust-toolchain.toml`.**
